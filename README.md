@@ -9,6 +9,7 @@ A zero-bloat, ad-free Android utility for turning any Android project `.zip` int
 ## Core Features
 
 - **1-Screen Minimal UI:** Repo picker, Branch picker (auto-remembered), and one big **Pick ZIP & Build** button.
+- **Create New Repo In-App (`+`):** Starting a brand-new app? Tap `+` in the top bar, type a name, and Zip2Apk creates and selects the GitHub repo automatically—no browser needed.
 - **Share / Open-With Support:** Tap **Share → Zip2Apk** or **Open with → Zip2Apk** on any `.zip` file to start building immediately.
 - **No-Size-Limit Streaming & Smart Diffing:** Streams ZIPs directly to cache, strips wrapper folders, ignores junk (`build/`, `.gradle/`, `.git/`, `.idea/`), skips unchanged files via Git SHA-1, uploads normal files 6-way in parallel, and throttles >5 MB files sequentially to avoid OOM crashes.
 - **Automated Commit Messages:** Auto-formats commits as `RepoName • vX.Y • 19 Dec 2026, 01:15 AM` by reading `versionName` from Gradle.
@@ -27,8 +28,8 @@ A zero-bloat, ad-free Android utility for turning any Android project `.zip` int
 
 | File | Purpose |
 | :--- | :--- |
-| `app/src/main/java/com/zip2apk/app/MainActivity.kt` | Minimal Jetpack Compose UI, repo/branch selectors, refresh button, Share/Open-With ZIP receiver, wrong-repo guard, and the 1-tap **Copy for Gemini** error card. |
-| `app/src/main/java/com/zip2apk/app/GitHubClient.kt` | Streaming ZIP extractor, Git SHA-1 diffing, memory-safe parallel blob uploader, Actions status poller, APK artifact downloader, and Gradle/Kotlin error log extractor. |
+| `app/src/main/java/com/zip2apk/app/MainActivity.kt` | Minimal Jetpack Compose UI, repo/branch selectors, `+` new-repo creator, refresh button, Share/Open-With ZIP receiver, wrong-repo guard, and the 1-tap **Copy for Gemini** error card. |
+| `app/src/main/java/com/zip2apk/app/GitHubClient.kt` | Repo creation, streaming ZIP extractor, Git SHA-1 diffing, memory-safe parallel blob uploader, Actions status poller, APK artifact downloader, and Gradle/Kotlin error log extractor. |
 | `app/src/main/java/com/zip2apk/app/BuildService.kt` | Foreground service that runs the push → build → download pipeline in the background, updates notifications, and launches Android's package installer via `FileProvider`. |
 | `app/src/main/java/com/zip2apk/app/Prefs.kt` | Encrypted local storage (`EncryptedSharedPreferences`) for your GitHub Personal Access Token (PAT) and last-used repository/branch. |
 | `.github/workflows/build.yml` | Fast GitHub Actions workflow using Gradle caching, `-x lint -x test`, auto-incrementing `versionCode` (`github.run_number`), and `compression-level: 0` artifacts. |
@@ -41,7 +42,7 @@ A zero-bloat, ad-free Android utility for turning any Android project `.zip` int
 ### 1. GitHub Personal Access Token (PAT)
 Tap the ⚙️ icon in Zip2Apk and paste your PAT:
 - **Classic PAT:** `repo` and `workflow` scopes.
-- **Fine-grained PAT:** `Contents (Read & Write)` and `Actions (Read & Write)`.
+- **Fine-grained PAT:** `Administration (Read & Write)` (for creating new repos), `Contents (Read & Write)`, and `Actions (Read & Write)`.
 
 ### 2. Permanent Release Signing (So Updates Never Ask to Uninstall)
 1. Go to **Actions → Generate Permanent Keystore → Run workflow**.

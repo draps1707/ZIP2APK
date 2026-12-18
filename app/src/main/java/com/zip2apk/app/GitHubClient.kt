@@ -69,6 +69,24 @@ class GitHubClient(private val pat: String) {
         return body
     }
 
+    suspend fun createRepo(name: String, isPrivate: Boolean = true): RepoItem = withContext(Dispatchers.IO) {
+        val payload = JSONObject()
+            .put("name", name.trim())
+            .put("private", isPrivate)
+            .put("auto_init", true)
+            .toString()
+        val raw = executeJson(
+            requestBuilder("https://api.github.com/user/repos")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+        )
+        val obj = JSONObject(raw)
+        RepoItem(
+            fullName = obj.getString("full_name"),
+            defaultBranch = obj.optString("default_branch", "main").ifBlank { "main" }
+        )
+    }
+
     suspend fun listRepos(): List<RepoItem> = withContext(Dispatchers.IO) {
         val raw = executeJson(
             requestBuilder("https://api.github.com/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator").build()

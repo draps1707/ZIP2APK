@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -99,6 +100,7 @@ fun Zip2ApkScreen(
 
     var pat by remember { mutableStateOf(prefs.pat) }
     var showPatDialog by remember { mutableStateOf(pat.isBlank()) }
+    var showNewRepoDialog by remember { mutableStateOf(false) }
 
     var repos by remember { mutableStateOf<List<RepoItem>>(emptyList()) }
     var selectedRepo by remember { mutableStateOf(prefs.lastRepo) }
@@ -162,7 +164,7 @@ fun Zip2ApkScreen(
         }
     }
 
-    fun loadRepos() {
+    fun loadRepos(forceSelectRepo: String? = null) {
         if (pat.isBlank()) return
         scope.launch {
             loadingMeta = true
@@ -171,7 +173,9 @@ fun Zip2ApkScreen(
                 val gh = GitHubClient(pat)
                 val list = gh.listRepos()
                 repos = list
-                if (selectedRepo.isBlank() || list.none { it.fullName == selectedRepo }) {
+                if (!forceSelectRepo.isNullOrBlank()) {
+                    selectedRepo = forceSelectRepo
+                } else if (selectedRepo.isBlank() || list.none { it.fullName == selectedRepo }) {
                     selectedRepo = list.firstOrNull()?.fullName.orEmpty()
                 }
                 if (selectedRepo.isNotBlank()) {
@@ -214,6 +218,12 @@ fun Zip2ApkScreen(
             TopAppBar(
                 title = { Text("Zip2Apk", fontWeight = FontWeight.Bold) },
                 actions = {
+                    IconButton(
+                        onClick = { showNewRepoDialog = true },
+                        enabled = pat.isNotBlank() && !loadingMeta && buildState !is BuildState.Running
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Create New Repository")
+                    }
                     IconButton(
                         onClick = { loadRepos() },
                         enabled = pat.isNotBlank() && !loadingMeta && buildState !is BuildState.Running
@@ -411,13 +421,57 @@ fun Zip2ApkScreen(
         }
     }
 
+    if (showNewRepoDialog) {
+        var newRepoName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showNewRepoDialog = false },
+            title = { Text("New GitHub Repository") },
+            text = {
+                OutlinedTextField(
+                    value = newRepoName,
+                    onValueChange = { newRepoName = it },
+                    label = { Text("Repository name (e.g. MyApp)") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val clean = newRepoName.trim().replace(" ", "-")
+                        showNewRepoDialog = false
+                        scope.launch {
+                            loadingMeta = true
+                            metaError = null
+                            try {
+                                val created = GitHubClient(pat).createRepo(clean, isPrivate = true)
+                                Toast.makeText(context, "Created ${created.fullName}", Toast.LENGTH_SHORT).show()
+                                loadRepos(forceSelectRepo = created.fullName)
+                            } catch (e: Exception) {
+                                metaError = e.message
+                                loadingMeta = false
+                            }
+                        }
+                    },
+                    enabled = newRepoName.isNotBlank()
+                ) {
+                    Text("Create")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewRepoDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     if (pendingConfirmUri != null) {
         val uriToRun = pendingConfirmUri!!
         AlertDialog(
             onDismissRequest = { pendingConfirmUri = null },
             title = { Text("Confirm Repository") },
             text = {
-                Text("Push "$pendingConfirmZipName" to "$selectedRepo" ($selectedBranch)?")
+                Text("Push '$pendingConfirmZipName' to '$selectedRepo' ($selectedBranch)?")
             },
             confirmButton = {
                 Button(onClick = {
