@@ -29,10 +29,10 @@ A zero-bloat, ad-free Android utility for turning any Android project `.zip` int
 | File | Purpose |
 | :--- | :--- |
 | `app/src/main/java/com/zip2apk/app/MainActivity.kt` | Minimal Jetpack Compose UI, repo/branch selectors, `+` new-repo creator, refresh button, Share/Open-With ZIP receiver, wrong-repo guard, and the 1-tap **Copy for Gemini** error card. |
-| `app/src/main/java/com/zip2apk/app/GitHubClient.kt` | Repo creation, streaming ZIP extractor, Git SHA-1 diffing, memory-safe parallel blob uploader, Actions status poller, APK artifact downloader, and Gradle/Kotlin error log extractor. |
+| `app/src/main/java/com/zip2apk/app/GitHubClient.kt` | Repo creation, streaming ZIP extractor, Git SHA-1 diffing, memory-safe parallel blob uploader, Actions status poller, reliable `ZipFile` APK artifact downloader, and Gradle/Kotlin error log extractor. |
 | `app/src/main/java/com/zip2apk/app/BuildService.kt` | Foreground service that runs the push → build → download pipeline in the background, updates notifications, and launches Android's package installer via `FileProvider`. |
 | `app/src/main/java/com/zip2apk/app/Prefs.kt` | Encrypted local storage (`EncryptedSharedPreferences`) for your GitHub Personal Access Token (PAT) and last-used repository/branch. |
-| `.github/workflows/build.yml` | Fast GitHub Actions workflow using Gradle caching, `-x lint -x test`, auto-incrementing `versionCode` (`github.run_number`), and `compression-level: 0` artifacts. |
+| `.github/workflows/build.yml` | Fast GitHub Actions workflow using Gradle caching, `-x lint -x test`, auto-incrementing `versionCode` (`github.run_number`), and fast Deflate artifacts. |
 | `.github/workflows/generate-keystore.yml` | 1-click workflow to generate a permanent `.jks` signing keystore and its `KEYSTORE_BASE64.txt` directly inside GitHub. |
 
 ---

@@ -25,6 +25,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 data class RepoItem(val fullName: String, val defaultBranch: String)
@@ -44,6 +45,11 @@ class GitHubClient(private val pat: String) {
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .followRedirects(true)
+        .build()
+
+    private val noRedirectClient = client.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -461,31 +467,71 @@ class GitHubClient(private val pat: String) {
         val downloadUrl = chosenArtifact.getString("archive_download_url")
         onProgress("Downloading Release APK...")
 
+        val artifactZip = File(cacheDir, "artifact_download.zip")
         val apkFile = File(cacheDir, "zip2apk_update.apk")
+        if (artifactZip.exists()) artifactZip.delete()
         if (apkFile.exists()) apkFile.delete()
 
-        client.newCall(requestBuilder(downloadUrl).build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Artifact download failed: HTTP ${resp.code}")
-            }
-            val bodyStream = resp.body?.byteStream() ?: throw IllegalStateException("Empty artifact response.")
-            ZipInputStream(bodyStream).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
-                        FileOutputStream(apkFile).use { fos ->
-                            zis.copyTo(fos, bufferSize = 64 * 1024)
-                        }
-                        break
+        try {
+            // Step 1: Request GitHub artifact URL without auto-redirect so Azure Blob Storage doesn't receive GitHub headers
+            var signedBlobUrl: String? = null
+            noRedirectClient.newCall(requestBuilder(downloadUrl).build()).execute().use { resp ->
+                when (resp.code) {
+                    in 300..399 -> {
+                        signedBlobUrl = resp.header("Location")
+                            ?: throw IllegalStateException("GitHub returned redirect ${resp.code} without Location header.")
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
+                    in 200..299 -> {
+                        val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty artifact response.")
+                        FileOutputStream(artifactZip).use { fos -> stream.copyTo(fos, 64 * 1024) }
+                    }
+                    else -> {
+                        throw IllegalStateException("Artifact download failed: HTTP ${resp.code} ${resp.body?.string().orEmpty().take(200)}")
+                    }
                 }
             }
-        }
 
-        if (!apkFile.exists() || apkFile.length() == 0L) {
-            throw IllegalStateException("No .apk file found inside downloaded artifact.")
+            // Step 2: Download directly from the signed Azure Blob URL with clean headers
+            if (signedBlobUrl != null) {
+                client.newCall(Request.Builder().url(signedBlobUrl!!).build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("Signed artifact download failed: HTTP ${resp.code}")
+                    }
+                    val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty signed artifact response.")
+                    FileOutputStream(artifactZip).use { fos -> stream.copyTo(fos, 64 * 1024) }
+                }
+            }
+
+            if (!artifactZip.exists() || artifactZip.length() < 4L) {
+                throw IllegalStateException("Downloaded artifact ZIP is empty.")
+            }
+
+            // Step 3: Extract APK using ZipFile (reads Central Directory — 100% compatible with compression-level 0 & ZIP64)
+            onProgress("Extracting Release APK...")
+            val foundNames = mutableListOf<String>()
+            ZipFile(artifactZip).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    if (!entry.isDirectory) {
+                        foundNames.add(entry.name)
+                        if (entry.name.endsWith(".apk", ignoreCase = true)) {
+                            zf.getInputStream(entry).use { zis ->
+                                FileOutputStream(apkFile).use { fos ->
+                                    zis.copyTo(fos, 64 * 1024)
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (!apkFile.exists() || apkFile.length() == 0L) {
+                throw IllegalStateException("No .apk file found inside downloaded artifact (entries: ${foundNames.joinToString()}).")
+            }
+        } finally {
+            if (artifactZip.exists()) artifactZip.delete()
         }
 
         apkFile
@@ -545,7 +591,6 @@ class GitHubClient(private val pat: String) {
             .map { it.replace(tsRegex, "").replace(ansiRegex, "").trimEnd() }
             .filter { it.isNotBlank() }
 
-        // Trim out GitHub Actions post-job cleanup / Gradle daemon shutdown noise
         val cleanupIdx = allLines.indexOfFirst {
             it.startsWith("Post job cleanup.") || it.startsWith("##[group]Stopping Gradle daemons")
         }
