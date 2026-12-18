@@ -1,6 +1,3 @@
 <resources>
-    <style name="Theme.MoodDial" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#090B10</item>
-        <item name="android:navigationBarColor">#090B10</item>
-    </style>
+    <style name="Theme.Zip2Apk" parent="android:Theme.Material.NoActionBar" />
 </resources>
