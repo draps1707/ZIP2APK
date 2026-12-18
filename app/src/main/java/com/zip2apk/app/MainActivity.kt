@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -21,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.UploadFile
@@ -105,6 +107,10 @@ fun Zip2ApkScreen(
     var loadingMeta by remember { mutableStateOf(false) }
     var metaError by remember { mutableStateOf<String?>(null) }
 
+    // Wrong-repo safety net confirmation state
+    var pendingConfirmUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingConfirmZipName by remember { mutableStateOf("") }
+
     val buildState by BuildService.state.collectAsState()
 
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -117,7 +123,7 @@ fun Zip2ApkScreen(
         }
     }
 
-    fun startBuild(uri: Uri) {
+    fun launchService(uri: Uri) {
         if (pat.isBlank() || selectedRepo.isBlank() || selectedBranch.isBlank()) {
             Toast.makeText(context, "Select PAT, Repo & Branch first", Toast.LENGTH_SHORT).show()
             return
@@ -139,6 +145,21 @@ fun Zip2ApkScreen(
             putExtra(BuildService.EXTRA_ZIP_URI, uri.toString())
         }
         context.startForegroundService(serviceIntent)
+    }
+
+    fun requestBuildWithSafetyCheck(uri: Uri) {
+        if (pat.isBlank() || selectedRepo.isBlank() || selectedBranch.isBlank()) {
+            Toast.makeText(context, "Select PAT, Repo & Branch first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val zipName = queryDisplayName(context, uri)
+        val repoShort = selectedRepo.substringAfter('/')
+        if (zipName.isNotBlank() && !namesRoughlyMatch(zipName, repoShort)) {
+            pendingConfirmZipName = zipName
+            pendingConfirmUri = uri
+        } else {
+            launchService(uri)
+        }
     }
 
     fun loadRepos() {
@@ -175,17 +196,17 @@ fun Zip2ApkScreen(
         if (pat.isNotBlank()) loadRepos()
     }
 
-    // Auto-start build when a ZIP is shared or opened with Zip2Apk
+    // Auto-handle ZIP shared or opened with Zip2Apk
     LaunchedEffect(incomingZipUri, selectedRepo, selectedBranch, pat) {
         if (incomingZipUri != null && pat.isNotBlank() && selectedRepo.isNotBlank() && selectedBranch.isNotBlank() && buildState !is BuildState.Running) {
             val uri = incomingZipUri
             onConsumeIncomingZip()
-            startBuild(uri)
+            requestBuildWithSafetyCheck(uri)
         }
     }
 
     val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) startBuild(uri)
+        if (uri != null) requestBuildWithSafetyCheck(uri)
     }
 
     Scaffold(
@@ -193,6 +214,12 @@ fun Zip2ApkScreen(
             TopAppBar(
                 title = { Text("Zip2Apk", fontWeight = FontWeight.Bold) },
                 actions = {
+                    IconButton(
+                        onClick = { loadRepos() },
+                        enabled = pat.isNotBlank() && !loadingMeta && buildState !is BuildState.Running
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh Repositories")
+                    }
                     IconButton(onClick = { showPatDialog = true }) {
                         Icon(Icons.Default.Settings, contentDescription = "GitHub PAT")
                     }
@@ -299,6 +326,26 @@ fun Zip2ApkScreen(
                         }
                     }
                 }
+                is BuildState.PushedNoWorkflow -> {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("Code Pushed", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                "Uploaded to ${s.repo}, but no .github/workflows/ file was found to build an APK.",
+                                fontSize = 13.sp
+                            )
+                            TextButton(onClick = { BuildService.resetState() }) {
+                                Text("OK")
+                            }
+                        }
+                    }
+                }
                 is BuildState.Error -> {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -364,6 +411,30 @@ fun Zip2ApkScreen(
         }
     }
 
+    if (pendingConfirmUri != null) {
+        val uriToRun = pendingConfirmUri!!
+        AlertDialog(
+            onDismissRequest = { pendingConfirmUri = null },
+            title = { Text("Confirm Repository") },
+            text = {
+                Text("Push "$pendingConfirmZipName" to "$selectedRepo" ($selectedBranch)?")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    pendingConfirmUri = null
+                    launchService(uriToRun)
+                }) {
+                    Text("Push & Build")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingConfirmUri = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     if (showPatDialog) {
         var inputPat by remember { mutableStateOf(pat) }
         AlertDialog(
@@ -392,6 +463,21 @@ fun Zip2ApkScreen(
             }
         )
     }
+}
+
+private fun queryDisplayName(context: Context, uri: Uri): String {
+    return runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else ""
+        } ?: ""
+    }.getOrDefault("")
+}
+
+private fun namesRoughlyMatch(zipName: String, repoShort: String): Boolean {
+    val cleanZip = zipName.substringBeforeLast('.').lowercase().replace(Regex("[^a-z0-9]"), "")
+    val cleanRepo = repoShort.lowercase().replace(Regex("[^a-z0-9]"), "")
+    if (cleanZip.isBlank() || cleanRepo.isBlank()) return true
+    return cleanZip.contains(cleanRepo) || cleanRepo.contains(cleanZip)
 }
 
 private fun copyToClipboard(context: Context, text: String) {

@@ -26,6 +26,7 @@ sealed class BuildState {
     data object Idle : BuildState()
     data class Running(val message: String) : BuildState()
     data class Ready(val apkFile: File) : BuildState()
+    data class PushedNoWorkflow(val repo: String) : BuildState()
     data class Error(
         val summary: String,
         val details: String? = null,
@@ -66,8 +67,15 @@ class BuildService : Service() {
                 }
 
                 update("Preparing ZIP...")
-                val commitSha = gh.pushZip(this@BuildService, repo, branch, zipUri, update)
-                val apkFile = gh.waitForBuildAndDownloadApk(repo, branch, commitSha, cacheDir, update)
+                val pushResult = gh.pushZip(this@BuildService, repo, branch, zipUri, update)
+
+                if (!pushResult.hasWorkflow) {
+                    _state.value = BuildState.PushedNoWorkflow(repo)
+                    notifyInfo("Code pushed to $repo (no build workflow found)")
+                    return@launch
+                }
+
+                val apkFile = gh.waitForBuildAndDownloadApk(repo, branch, pushResult.commitSha, cacheDir, update)
 
                 _state.value = BuildState.Ready(apkFile)
                 notifyReady(apkFile)
@@ -142,6 +150,22 @@ class BuildService : Service() {
             .setContentText("Tap to install / update")
             .setAutoCancel(true)
             .setContentIntent(pi)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif)
+    }
+
+    private fun notifyInfo(text: String) {
+        val openIntent = PendingIntent.getActivity(
+            this, 3,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentTitle("Zip2Apk")
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
             .build()
         getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif)
     }

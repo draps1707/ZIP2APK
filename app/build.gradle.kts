@@ -21,9 +21,9 @@ android {
             val ksFile = file("release.jks")
             if (ksFile.exists()) {
                 storeFile = ksFile
-                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "zip2apk123"
-                keyAlias = System.getenv("KEY_ALIAS") ?: "zip2apk"
-                keyPassword = System.getenv("KEY_PASSWORD") ?: "zip2apk123"
+                storePassword = System.getenv("KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "zip2apk123"
+                keyAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "zip2apk"
+                keyPassword = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "zip2apk123"
             }
         }
     }

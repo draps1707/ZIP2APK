@@ -29,6 +29,8 @@ import java.util.zip.ZipInputStream
 
 data class RepoItem(val fullName: String, val defaultBranch: String)
 
+data class PushResult(val commitSha: String, val hasWorkflow: Boolean)
+
 class BuildFailedException(
     val summary: String,
     val extractedLog: String,
@@ -99,7 +101,7 @@ class GitHubClient(private val pat: String) {
         branch: String,
         zipUri: Uri,
         onProgress: (String) -> Unit
-    ): String = withContext(Dispatchers.IO) {
+    ): PushResult = withContext(Dispatchers.IO) {
         val workDir = File(context.cacheDir, "zip_extract_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             onProgress("Scanning & extracting ZIP...")
@@ -225,39 +227,56 @@ class GitHubClient(private val pat: String) {
                 onProgress("Uploading ${toUpload.size} changed files (${unchanged.size} skipped)...")
             }
 
-            // Parallel blob uploads (6 concurrent)
-            val semaphore = Semaphore(6)
+            // Memory-safe uploads: <= 5 MB in parallel (6x), > 5 MB sequentially (1x)
+            val largeThreshold = 5L * 1024L * 1024L
+            val smallFiles = toUpload.filter { it.second.length() <= largeThreshold }
+            val largeFiles = toUpload.filter { it.second.length() > largeThreshold }
+            val totalUploads = toUpload.size
             val doneCount = AtomicInteger(0)
-            val uploadedBlobs = coroutineScope {
-                toUpload.map { (path, file) ->
+
+            fun uploadSingleBlob(path: String, file: File): Triple<String, String, String> {
+                val bytes = file.readBytes()
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                val payload = JSONObject()
+                    .put("content", b64)
+                    .put("encoding", "base64")
+                    .toString()
+                val resp = JSONObject(
+                    executeJson(
+                        requestBuilder("https://api.github.com/repos/$fullName/git/blobs")
+                            .post(payload.toRequestBody(jsonMedia))
+                            .build()
+                    )
+                )
+                val count = doneCount.incrementAndGet()
+                onProgress("Uploading $count / $totalUploads files...")
+                val mode = if (path.endsWith("gradlew") || path.endsWith(".sh")) "100755" else "100644"
+                return Triple(path, resp.getString("sha"), mode)
+            }
+
+            val semaphore = Semaphore(6)
+            val uploadedSmall = coroutineScope {
+                smallFiles.map { (path, file) ->
                     async(Dispatchers.IO) {
-                        semaphore.withPermit {
-                            val bytes = file.readBytes()
-                            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                            val payload = JSONObject()
-                                .put("content", b64)
-                                .put("encoding", "base64")
-                                .toString()
-                            val resp = JSONObject(
-                                executeJson(
-                                    requestBuilder("https://api.github.com/repos/$fullName/git/blobs")
-                                        .post(payload.toRequestBody(jsonMedia))
-                                        .build()
-                                )
-                            )
-                            val count = doneCount.incrementAndGet()
-                            onProgress("Uploading $count / ${toUpload.size} files...")
-                            val mode = if (path.endsWith("gradlew") || path.endsWith(".sh")) "100755" else "100644"
-                            Triple(path, resp.getString("sha"), mode)
-                        }
+                        semaphore.withPermit { uploadSingleBlob(path, file) }
                     }
                 }.awaitAll()
+            }
+
+            val uploadedLarge = largeFiles.map { (path, file) ->
+                onProgress("Uploading large file: ${path.substringAfterLast('/')}...")
+                uploadSingleBlob(path, file)
+            }
+
+            val allTreeEntries = unchanged + uploadedSmall + uploadedLarge
+            val hasWorkflow = allTreeEntries.any { (path, _, _) ->
+                path.startsWith(".github/workflows/") && (path.endsWith(".yml") || path.endsWith(".yaml"))
             }
 
             // Build new tree
             onProgress("Creating commit...")
             val treeItems = JSONArray()
-            for ((path, sha, mode) in unchanged + uploadedBlobs) {
+            for ((path, sha, mode) in allTreeEntries) {
                 treeItems.put(
                     JSONObject()
                         .put("path", path)
@@ -311,10 +330,12 @@ class GitHubClient(private val pat: String) {
                     .build()
             )
 
-            // Auto-cancel older queued/in-progress builds on this branch so the new build runs immediately
-            cancelOlderRuns(fullName, branch, newCommitSha)
+            // Auto-cancel older queued/in-progress builds on this branch
+            if (hasWorkflow) {
+                cancelOlderRuns(fullName, branch, newCommitSha)
+            }
 
-            newCommitSha
+            PushResult(commitSha = newCommitSha, hasWorkflow = hasWorkflow)
         } finally {
             workDir.deleteRecursively()
         }
@@ -502,9 +523,15 @@ class GitHubClient(private val pat: String) {
         val tsRegex = Regex("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+Z\\s?")
         val ansiRegex = Regex("\\u001B\\[[;\\d]*m")
 
-        val lines = rawLog.lines()
+        val allLines = rawLog.lines()
             .map { it.replace(tsRegex, "").replace(ansiRegex, "").trimEnd() }
             .filter { it.isNotBlank() }
+
+        // Trim out GitHub Actions post-job cleanup / Gradle daemon shutdown noise
+        val cleanupIdx = allLines.indexOfFirst {
+            it.startsWith("Post job cleanup.") || it.startsWith("##[group]Stopping Gradle daemons")
+        }
+        val lines = if (cleanupIdx > 0) allLines.subList(0, cleanupIdx) else allLines
 
         val picked = mutableListOf<String>()
         val seenIndices = mutableSetOf<Int>()
@@ -522,20 +549,20 @@ class GitHubClient(private val pat: String) {
             when {
                 l.startsWith("e: file://") || l.startsWith("e: ") -> addRange(i, i + 2)
                 l.contains("AAPT: error:") || l.contains("ERROR:") || l.contains("Unresolved reference") -> addRange(i - 1, i + 2)
-                l.startsWith("FAILURE: Build failed with an exception.") -> addRange(i, i + 22)
-                l.startsWith("* What went wrong:") -> addRange(i, i + 15)
-                l.contains("Execution failed for task") -> addRange(i - 1, i + 10)
-                l.startsWith("##[error]") -> addRange(i - 2, i + 2)
+                l.startsWith("FAILURE: Build failed with an exception.") -> addRange(i, i + 18)
+                l.startsWith("* What went wrong:") -> addRange(i, i + 12)
+                l.contains("Execution failed for task") -> addRange(i - 1, i + 8)
+                l.startsWith("##[error]") -> addRange(i - 2, i)
             }
         }
 
         val resultLines = if (picked.isNotEmpty()) {
-            picked.take(65)
+            picked.take(55)
         } else {
-            lines.takeLast(45)
+            lines.takeLast(40)
         }
 
-        return resultLines.joinToString("\n").take(4500)
+        return resultLines.joinToString("\n").take(4000)
     }
 
     private fun shouldIgnore(path: String): Boolean {
