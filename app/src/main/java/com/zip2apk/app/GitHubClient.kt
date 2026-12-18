@@ -25,6 +25,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
@@ -50,6 +51,14 @@ class GitHubClient(private val pat: String) {
     private val noRedirectClient = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
+        .build()
+
+    // Shorter read timeout so stalled CDN/Azure connections trigger auto-retry fast
+    private val fastDownloadClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -203,7 +212,7 @@ class GitHubClient(private val pat: String) {
             )
             val baseTreeSha = commitJson.getJSONObject("tree").getString("sha")
 
-            // Fetch remote tree for smart diffing + .github/ protection
+            // Fetch remote tree for smart diffing + .github/ & keystore protection
             val remoteBlobs = mutableMapOf<String, Pair<String, String>>() // path -> (sha, mode)
             val treeJson = JSONObject(
                 executeJson(requestBuilder("https://api.github.com/repos/$fullName/git/trees/$baseTreeSha?recursive=1").build())
@@ -234,14 +243,18 @@ class GitHubClient(private val pat: String) {
                 }
             }
 
-            // Protect existing .github/workflows/ if incoming ZIP doesn't include any workflow files
+            // Protect existing .github/workflows/ and .jks/.keystore files if incoming ZIP doesn't include them
+            val existingLocalPaths = normalizedFiles.map { it.first }.toSet()
             val zipHasWorkflows = normalizedFiles.any { (path, _) -> path.startsWith(".github/workflows/") }
-            if (!zipHasWorkflows) {
-                val existingLocalPaths = normalizedFiles.map { it.first }.toSet()
-                for ((remotePath, shaAndMode) in remoteBlobs) {
-                    if (remotePath.startsWith(".github/") && remotePath !in existingLocalPaths) {
-                        unchanged.add(Triple(remotePath, shaAndMode.first, shaAndMode.second))
-                    }
+            val zipHasKeystore = normalizedFiles.any { (path, _) ->
+                path.endsWith(".jks", ignoreCase = true) || path.endsWith(".keystore", ignoreCase = true)
+            }
+            for ((remotePath, shaAndMode) in remoteBlobs) {
+                if (remotePath in existingLocalPaths) continue
+                val keepWorkflow = !zipHasWorkflows && remotePath.startsWith(".github/")
+                val keepKeystore = !zipHasKeystore && (remotePath.endsWith(".jks", ignoreCase = true) || remotePath.endsWith(".keystore", ignoreCase = true))
+                if (keepWorkflow || keepKeystore) {
+                    unchanged.add(Triple(remotePath, shaAndMode.first, shaAndMode.second))
                 }
             }
 
@@ -443,6 +456,26 @@ class GitHubClient(private val pat: String) {
 
         val finalRunId = runId ?: throw IllegalStateException("Timed out waiting for GitHub Actions run.")
 
+        val apkFile = File(cacheDir, "zip2apk_update.apk")
+        if (apkFile.exists()) apkFile.delete()
+
+        // FAST PATH: Prefer direct Release APK from GitHub's global Fastly CDN (skips slow Azure ZIP + unzip)
+        val releaseAssetApiUrl = findMatchingReleaseApkAssetUrl(fullName, commitSha)
+        if (releaseAssetApiUrl != null) {
+            try {
+                onProgress("Fetching Release APK (Fast CDN)...")
+                val signedCdnUrl = resolveSignedDownloadUrl(releaseAssetApiUrl, acceptOctetStream = true)
+                downloadFileFast(signedCdnUrl, apkFile, cacheDir, onProgress)
+                if (apkFile.exists() && apkFile.length() > 1024L) {
+                    return@withContext apkFile
+                }
+            } catch (_: Exception) {
+                // Fall back to Actions Artifact seamlessly if Release CDN fails
+                if (apkFile.exists()) apkFile.delete()
+            }
+        }
+
+        // FALLBACK PATH: Download Actions Artifact ZIP using 4-thread parallel downloader, then extract .apk
         onProgress("Fetching APK artifact...")
         val artifactsJson = JSONObject(
             executeJson(
@@ -464,49 +497,18 @@ class GitHubClient(private val pat: String) {
             }
         }
 
-        val downloadUrl = chosenArtifact.getString("archive_download_url")
-        onProgress("Downloading Release APK...")
-
+        val artifactDownloadUrl = chosenArtifact.getString("archive_download_url")
         val artifactZip = File(cacheDir, "artifact_download.zip")
-        val apkFile = File(cacheDir, "zip2apk_update.apk")
         if (artifactZip.exists()) artifactZip.delete()
-        if (apkFile.exists()) apkFile.delete()
 
         try {
-            // Step 1: Request GitHub artifact URL without auto-redirect so Azure Blob Storage doesn't receive GitHub headers
-            var signedBlobUrl: String? = null
-            noRedirectClient.newCall(requestBuilder(downloadUrl).build()).execute().use { resp ->
-                when (resp.code) {
-                    in 300..399 -> {
-                        signedBlobUrl = resp.header("Location")
-                            ?: throw IllegalStateException("GitHub returned redirect ${resp.code} without Location header.")
-                    }
-                    in 200..299 -> {
-                        val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty artifact response.")
-                        FileOutputStream(artifactZip).use { fos -> stream.copyTo(fos, 64 * 1024) }
-                    }
-                    else -> {
-                        throw IllegalStateException("Artifact download failed: HTTP ${resp.code} ${resp.body?.string().orEmpty().take(200)}")
-                    }
-                }
-            }
-
-            // Step 2: Download directly from the signed Azure Blob URL with clean headers
-            if (signedBlobUrl != null) {
-                client.newCall(Request.Builder().url(signedBlobUrl!!).build()).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IllegalStateException("Signed artifact download failed: HTTP ${resp.code}")
-                    }
-                    val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty signed artifact response.")
-                    FileOutputStream(artifactZip).use { fos -> stream.copyTo(fos, 64 * 1024) }
-                }
-            }
+            val signedArtifactUrl = resolveSignedDownloadUrl(artifactDownloadUrl, acceptOctetStream = false)
+            downloadFileFast(signedArtifactUrl, artifactZip, cacheDir, onProgress)
 
             if (!artifactZip.exists() || artifactZip.length() < 4L) {
                 throw IllegalStateException("Downloaded artifact ZIP is empty.")
             }
 
-            // Step 3: Extract APK using ZipFile (reads Central Directory — 100% compatible with compression-level 0 & ZIP64)
             onProgress("Extracting Release APK...")
             val foundNames = mutableListOf<String>()
             ZipFile(artifactZip).use { zf ->
@@ -535,6 +537,237 @@ class GitHubClient(private val pat: String) {
         }
 
         apkFile
+    }
+
+    private fun findMatchingReleaseApkAssetUrl(fullName: String, commitSha: String): String? {
+        return runCatching {
+            val (tagCode, tagRaw) = executeRaw(
+                requestBuilder("https://api.github.com/repos/$fullName/git/ref/tags/latest").build()
+            )
+            if (tagCode !in 200..299) return null
+            val tagSha = JSONObject(tagRaw).getJSONObject("object").getString("sha")
+            if (tagSha != commitSha) return null
+
+            val (relCode, relRaw) = executeRaw(
+                requestBuilder("https://api.github.com/repos/$fullName/releases/tags/latest").build()
+            )
+            if (relCode !in 200..299) return null
+            val assets = JSONObject(relRaw).optJSONArray("assets") ?: return null
+            for (i in 0 until assets.length()) {
+                val asset = assets.getJSONObject(i)
+                val name = asset.optString("name")
+                if (name.endsWith(".apk", ignoreCase = true)) {
+                    return asset.getString("url")
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    private fun resolveSignedDownloadUrl(apiUrl: String, acceptOctetStream: Boolean): String {
+        val reqBuilder = Request.Builder()
+            .url(apiUrl)
+            .header("Authorization", "Bearer $pat")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+        if (acceptOctetStream) {
+            reqBuilder.header("Accept", "application/octet-stream")
+        } else {
+            reqBuilder.header("Accept", "application/vnd.github+json")
+        }
+        noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
+            return when (resp.code) {
+                in 300..399 -> resp.header("Location")
+                    ?: throw IllegalStateException("Redirect ${resp.code} missing Location header.")
+                in 200..299 -> apiUrl
+                else -> throw IllegalStateException("Download auth failed: HTTP ${resp.code}")
+            }
+        }
+    }
+
+    private suspend fun downloadFileFast(
+        url: String,
+        destFile: File,
+        cacheDir: File,
+        onProgress: (String) -> Unit
+    ) {
+        // Probe total size & HTTP Range support with a 1-byte range request
+        var totalSize = -1L
+        var supportsRange = false
+        runCatching {
+            val probeReq = Request.Builder().url(url).header("Range", "bytes=0-0").build()
+            fastDownloadClient.newCall(probeReq).execute().use { resp ->
+                if (resp.code == 206) {
+                    val contentRange = resp.header("Content-Range").orEmpty() // e.g. "bytes 0-0/6789012"
+                    val parsed = contentRange.substringAfter('/', "").toLongOrNull()
+                    if (parsed != null && parsed > 0L) {
+                        totalSize = parsed
+                        supportsRange = true
+                    }
+                } else if (resp.isSuccessful) {
+                    totalSize = resp.body?.contentLength() ?: -1L
+                }
+            }
+        }
+
+        // Use 4-thread parallel Range download if supported and > 512 KB
+        if (supportsRange && totalSize > 512L * 1024L) {
+            val threads = 4
+            val chunkSize = totalSize / threads
+            val partFiles = List(threads) { idx -> File(cacheDir, "dl_part_${System.currentTimeMillis()}_$idx.tmp") }
+            val downloadedBytes = AtomicLong(0L)
+            val startMs = System.currentTimeMillis()
+            val lastReportMs = AtomicLong(0L)
+
+            fun reportProgress(force: Boolean = false) {
+                val now = System.currentTimeMillis()
+                val prev = lastReportMs.get()
+                if (!force && now - prev < 500L) return
+                if (!lastReportMs.compareAndSet(prev, now) && !force) return
+                val done = downloadedBytes.get().coerceAtMost(totalSize)
+                val pct = ((done * 100L) / totalSize).toInt().coerceIn(0, 100)
+                val elapsedSec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
+                val kbps = (done / 1024.0) / elapsedSec
+                val speedStr = if (kbps >= 1024.0) {
+                    String.format(Locale.US, "%.1f MB/s", kbps / 1024.0)
+                } else {
+                    String.format(Locale.US, "%.0f KB/s", kbps)
+                }
+                val doneMb = done / (1024.0 * 1024.0)
+                val totalMb = totalSize / (1024.0 * 1024.0)
+                onProgress(String.format(Locale.US, "Downloading APK: %d%% (%.1f/%.1f MB • %s)", pct, doneMb, totalMb, speedStr))
+            }
+
+            try {
+                onProgress("Downloading APK (4x parallel)...")
+                coroutineScope {
+                    (0 until threads).map { idx ->
+                        val rangeStart = idx * chunkSize
+                        val rangeEnd = if (idx == threads - 1) totalSize - 1L else (rangeStart + chunkSize - 1L)
+                        val partFile = partFiles[idx]
+                        async(Dispatchers.IO) {
+                            downloadRangeWithRetry(
+                                url = url,
+                                start = rangeStart,
+                                end = rangeEnd,
+                                partFile = partFile,
+                                downloadedBytes = downloadedBytes,
+                                onTick = { reportProgress(false) }
+                            )
+                        }
+                    }.awaitAll()
+                }
+                reportProgress(true)
+
+                // Assemble parts into destination file
+                FileOutputStream(destFile).use { fos ->
+                    val buf = ByteArray(64 * 1024)
+                    for (part in partFiles) {
+                        part.inputStream().use { fis ->
+                            var read = fis.read(buf)
+                            while (read != -1) {
+                                fos.write(buf, 0, read)
+                                read = fis.read(buf)
+                            }
+                        }
+                    }
+                }
+                return
+            } finally {
+                partFiles.forEach { if (it.exists()) it.delete() }
+            }
+        }
+
+        // Single-stream fallback with live progress + auto-retry
+        var lastError: Exception? = null
+        for (attempt in 1..3) {
+            try {
+                val startMs = System.currentTimeMillis()
+                var lastReport = 0L
+                fastDownloadClient.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("Download HTTP ${resp.code}")
+                    val total = resp.body?.contentLength() ?: totalSize
+                    val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty download stream")
+                    FileOutputStream(destFile).use { fos ->
+                        val buf = ByteArray(64 * 1024)
+                        var done = 0L
+                        var read = stream.read(buf)
+                        while (read != -1) {
+                            fos.write(buf, 0, read)
+                            done += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReport >= 500L) {
+                                lastReport = now
+                                val elapsedSec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
+                                val kbps = (done / 1024.0) / elapsedSec
+                                val doneMb = done / (1024.0 * 1024.0)
+                                if (total > 0L) {
+                                    val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
+                                    val totalMb = total / (1024.0 * 1024.0)
+                                    onProgress(String.format(Locale.US, "Downloading APK: %d%% (%.1f/%.1f MB • %.0f KB/s)", pct, doneMb, totalMb, kbps))
+                                } else {
+                                    onProgress(String.format(Locale.US, "Downloading APK: %.1f MB (%.0f KB/s)", doneMb, kbps))
+                                }
+                            }
+                            read = stream.read(buf)
+                        }
+                    }
+                }
+                return
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < 3) {
+                    onProgress("Download stalled — retrying ($attempt/3)...")
+                    delay(1000L * attempt)
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Download failed after 3 attempts.")
+    }
+
+    private suspend fun downloadRangeWithRetry(
+        url: String,
+        start: Long,
+        end: Long,
+        partFile: File,
+        downloadedBytes: AtomicLong,
+        onTick: () -> Unit
+    ) {
+        val expectedLen = (end - start) + 1L
+        var currentOffset = 0L
+        var lastError: Exception? = null
+
+        for (attempt in 1..4) {
+            try {
+                val resumeStart = start + currentOffset
+                if (resumeStart > end) return
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Range", "bytes=$resumeStart-$end")
+                    .build()
+                fastDownloadClient.newCall(req).execute().use { resp ->
+                    if (resp.code != 206 && resp.code != 200) {
+                        throw IllegalStateException("Range chunk HTTP ${resp.code}")
+                    }
+                    val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty chunk stream")
+                    FileOutputStream(partFile, currentOffset > 0L).use { fos ->
+                        val buf = ByteArray(32 * 1024)
+                        var read = stream.read(buf)
+                        while (read != -1) {
+                            fos.write(buf, 0, read)
+                            currentOffset += read
+                            downloadedBytes.addAndGet(read.toLong())
+                            onTick()
+                            read = stream.read(buf)
+                        }
+                    }
+                }
+                if (currentOffset >= expectedLen) return
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < 4) delay(800L * attempt)
+            }
+        }
+        throw lastError ?: IllegalStateException("Chunk download stalled.")
     }
 
     private fun fetchAndFormatBuildError(fullName: String, runId: Long, conclusion: String): BuildFailedException {

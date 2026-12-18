@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
@@ -34,8 +37,10 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > app/release.jks
             echo "Using permanent release keystore from Secrets."
+          elif [ -f "app/release.jks" ]; then
+            echo "Using bundled permanent release keystore (app/release.jks)."
           else
-            echo "No KEYSTORE_BASE64 secret found. Generating temporary keystore..."
+            echo "No keystore found. Generating temporary keystore..."
             keytool -genkeypair -v -keystore app/release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias zip2apk -storepass zip2apk123 -keypass zip2apk123 -dname "CN=Zip2Apk, OU=Dev, O=Personal, L=Rourkela, ST=Odisha, C=IN"
           fi
 
@@ -54,3 +59,19 @@ jobs:
           path: app/build/outputs/apk/release/*.apk
           compression-level: 1
           retention-days: 7
+
+      - name: Publish Rolling Latest Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_NUM: ${{ github.run_number }}
+        run: |
+          APK_PATH=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$APK_PATH" Zip2Apk-latest.apk
+          git tag -f latest "${{ github.sha }}"
+          git push origin refs/tags/latest --force
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "Zip2Apk v1.${BUILD_NUM}" --notes "Automated Release APK build #${BUILD_NUM} (v1.${BUILD_NUM})."
+            gh release upload latest Zip2Apk-latest.apk --clobber
+          else
+            gh release create latest Zip2Apk-latest.apk --title "Zip2Apk v1.${BUILD_NUM}" --notes "Automated Release APK build #${BUILD_NUM} (v1.${BUILD_NUM})."
+          fi
