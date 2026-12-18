@@ -648,7 +648,8 @@ class GitHubClient(private val pat: String) {
         return try {
             val text = file.readText()
             val regex = Regex("versionName\\s*=?\\s*[\"']([^\"']+)[\"']")
-            regex.find(text)?.groupValues?.getOrNull(1)
+            val value = regex.find(text)?.groupValues?.getOrNull(1)?.trim()
+            if (value.isNullOrBlank() || value.contains('$') || value.endsWith('.')) null else value
         } catch (_: Exception) {
             null
         }
