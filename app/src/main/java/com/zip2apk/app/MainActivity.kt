@@ -41,7 +41,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.IntentCompat
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -132,6 +134,9 @@ fun Zip2ApkScreen(
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        withContext(Dispatchers.IO) {
+            cleanupOldCache(context)
         }
     }
 
@@ -506,13 +511,22 @@ private fun BuildStatusCard(item: RepoBuildItem, context: Context) {
                     fontSize = 15.sp,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                if (item.state !is BuildState.Running) {
-                    IconButton(
-                        onClick = { BuildService.dismissRepo(item.repo) },
-                        modifier = Modifier.size(28.dp)
-                    ) {
-                        Icon(Icons.Default.Close, contentDescription = "Dismiss", modifier = Modifier.size(18.dp))
-                    }
+                IconButton(
+                    onClick = {
+                        if (item.state is BuildState.Running) {
+                            BuildService.cancelBuild(context, item.repo, item.branch)
+                            Toast.makeText(context, "Canceled $repoShort build", Toast.LENGTH_SHORT).show()
+                        } else {
+                            BuildService.dismissRepo(item.repo)
+                        }
+                    },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = if (item.state is BuildState.Running) "Cancel build" else "Dismiss",
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
 
@@ -579,6 +593,22 @@ private fun BuildStatusCard(item: RepoBuildItem, context: Context) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+private fun cleanupOldCache(context: Context) {
+    runCatching {
+        val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        context.cacheDir.listFiles()?.forEach { f ->
+            val isStale = f.lastModified() < cutoff
+            val isZip2ApkTemp = f.name.endsWith("_update.apk") ||
+                f.name.endsWith("_artifact.zip") ||
+                f.name.endsWith(".tmp") ||
+                f.name.startsWith("zip_extract_")
+            if (isStale && isZip2ApkTemp) {
+                if (f.isDirectory) f.deleteRecursively() else f.delete()
             }
         }
     }

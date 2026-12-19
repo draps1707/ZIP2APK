@@ -59,9 +59,33 @@ class BuildService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val repo = intent?.getStringExtra(EXTRA_REPO) ?: return START_NOT_STICKY
-        val branch = intent.getStringExtra(EXTRA_BRANCH) ?: return START_NOT_STICKY
-        val zipUri = intent.data ?: intent.getStringExtra(EXTRA_ZIP_URI)?.let { Uri.parse(it) } ?: return START_NOT_STICKY
+        val branch = intent.getStringExtra(EXTRA_BRANCH) ?: ""
         val pat = Prefs(this).pat
+
+        if (intent.action == ACTION_CANCEL) {
+            activeJobs.remove(repo)?.cancel()
+            activeMessages.remove(repo)
+            dismissRepo(repo)
+            getSystemService(NotificationManager::class.java).cancel(alertNotifIdFor(repo))
+
+            if (pat.isNotBlank() && branch.isNotBlank()) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { GitHubClient(pat).cancelActiveRunsOnBranch(repo, branch) }
+                }
+            }
+
+            if (activeJobs.isEmpty()) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                getSystemService(NotificationManager::class.java).cancel(PROGRESS_NOTIF_ID)
+                stopSelf()
+            } else {
+                refreshForegroundProgress()
+            }
+            return START_NOT_STICKY
+        }
+
+        if (branch.isBlank()) return START_NOT_STICKY
+        val zipUri = intent.data ?: intent.getStringExtra(EXTRA_ZIP_URI)?.let { Uri.parse(it) } ?: return START_NOT_STICKY
 
         // Cancel any previous in-flight build for the SAME repo (other repos keep running in parallel)
         activeJobs.remove(repo)?.cancel()
@@ -101,7 +125,7 @@ class BuildService : Service() {
                 notifyReady(repo, apkFile)
                 launchInstaller(this@BuildService, apkFile)
             } catch (_: CancellationException) {
-                // Replaced by a newer push to the same repo
+                // Canceled by user or replaced by a newer push to the same repo
             } catch (e: BuildFailedException) {
                 setRepoState(
                     repo,
@@ -261,6 +285,7 @@ class BuildService : Service() {
         private const val CHANNEL_ID = "zip2apk_progress"
         private const val ALERT_CHANNEL_ID = "zip2apk_alerts"
         private const val PROGRESS_NOTIF_ID = 1001
+        const val ACTION_CANCEL = "com.zip2apk.app.ACTION_CANCEL"
         const val EXTRA_REPO = "extra_repo"
         const val EXTRA_BRANCH = "extra_branch"
         const val EXTRA_ZIP_URI = "extra_zip_uri"
@@ -276,6 +301,18 @@ class BuildService : Service() {
 
         fun dismissRepo(repo: String) {
             _builds.update { current -> current - repo }
+        }
+
+        fun cancelBuild(context: Context, repo: String, branch: String) {
+            dismissRepo(repo)
+            runCatching {
+                val intent = Intent(context, BuildService::class.java).apply {
+                    action = ACTION_CANCEL
+                    putExtra(EXTRA_REPO, repo)
+                    putExtra(EXTRA_BRANCH, branch)
+                }
+                context.startService(intent)
+            }
         }
 
         fun createInstallIntent(context: Context, apkFile: File): Intent {

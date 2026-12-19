@@ -246,6 +246,24 @@ class GitHubClient(private val pat: String) {
                 }
             }
 
+            // Auto-inject cached Release build.yml for raw Android ZIPs if neither ZIP nor repo has any workflow
+            val hasZipWorkflow = normalizedFiles.any { (path, _) ->
+                path.startsWith(".github/workflows/") && (path.endsWith(".yml") || path.endsWith(".yaml"))
+            }
+            val hasRemoteWorkflow = remoteBlobs.keys.any { path ->
+                path.startsWith(".github/workflows/") && (path.endsWith(".yml") || path.endsWith(".yaml"))
+            }
+            val isAndroidProject = normalizedFiles.any { (path, _) ->
+                path == "settings.gradle.kts" || path == "settings.gradle" ||
+                    path == "app/build.gradle.kts" || path == "app/build.gradle"
+            }
+            if (!hasZipWorkflow && !hasRemoteWorkflow && isAndroidProject) {
+                onProgress("No workflow found — auto-injecting build.yml...")
+                val wfFile = File(workDir, "AUTO_BUILD.yml")
+                wfFile.writeText(generateDefaultBuildWorkflow(fullName.substringAfter('/')), Charsets.UTF_8)
+                normalizedFiles.add(".github/workflows/build.yml" to wfFile)
+            }
+
             // Compute local Git SHA-1 and filter only changed/new files
             onProgress("Diffing ${normalizedFiles.size} files...")
             val toUpload = mutableListOf<Pair<String, File>>()
@@ -520,6 +538,111 @@ class GitHubClient(private val pat: String) {
         }
 
         return sb.toString()
+    }
+
+    private fun generateDefaultBuildWorkflow(repoShort: String): String {
+        val safeName = repoShort.replace(Regex("[^a-zA-Z0-9._-]"), "-")
+        return """name: Build Release APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${'$'}{{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle (Cached)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Prepare Release Keystore
+        env:
+          KEYSTORE_BASE64: ${'$'}{{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${'$'}KEYSTORE_BASE64" ]; then
+            echo "${'$'}KEYSTORE_BASE64" | base64 -d > app/release.jks
+          elif [ ! -f "app/release.jks" ]; then
+            keytool -genkeypair -v -keystore app/release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias zip2apk -storepass zip2apk123 -keypass zip2apk123 -dname "CN=$safeName, OU=Dev, O=Personal, C=IN"
+          fi
+
+      - name: Build Release APK
+        env:
+          KEYSTORE_PASSWORD: ${'$'}{{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${'$'}{{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${'$'}{{ secrets.KEY_PASSWORD }}
+          GITHUB_RUN_NUMBER: ${'$'}{{ github.run_number }}
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleRelease -x lint -x test
+          else
+            gradle assembleRelease -x lint -x test
+          fi
+
+      - name: Sign Unsigned APK If Needed
+        env:
+          KEYSTORE_PASSWORD: ${'$'}{{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${'$'}{{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${'$'}{{ secrets.KEY_PASSWORD }}
+        run: |
+          UNSIGNED=${'$'}(ls app/build/outputs/apk/release/*-unsigned.apk 2>/dev/null | head -n 1 || true)
+          if [ -n "${'$'}UNSIGNED" ]; then
+            BT_DIR=${'$'}(ls -d "${'$'}ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+            KS_PASS="${'$'}{KEYSTORE_PASSWORD:-zip2apk123}"
+            K_ALIAS="${'$'}{KEY_ALIAS:-zip2apk}"
+            K_PASS="${'$'}{KEY_PASSWORD:-zip2apk123}"
+            "${'$'}BT_DIR/zipalign" -f -p 4 "${'$'}UNSIGNED" app/build/outputs/apk/release/aligned.apk
+            "${'$'}BT_DIR/apksigner" sign --ks app/release.jks --ks-key-alias "${'$'}K_ALIAS" --ks-pass "pass:${'$'}KS_PASS" --key-pass "pass:${'$'}K_PASS" --out app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/aligned.apk
+            rm -f "${'$'}UNSIGNED" app/build/outputs/apk/release/aligned.apk
+          fi
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: app/build/outputs/apk/release/*.apk
+          compression-level: 1
+          retention-days: 7
+
+      - name: Publish Rolling Latest Release
+        env:
+          GH_TOKEN: ${'$'}{{ secrets.GITHUB_TOKEN }}
+          BUILD_NUM: ${'$'}{{ github.run_number }}
+        run: |
+          APK_PATH=${'$'}(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "${'$'}APK_PATH" $safeName-latest.apk
+          git tag -f latest "${'$'}{{ github.sha }}"
+          git push origin refs/tags/latest --force
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "$safeName build #${'$'}{BUILD_NUM}" --notes "Automated Release APK build #${'$'}{BUILD_NUM}."
+            gh release upload latest $safeName-latest.apk --clobber
+          else
+            gh release create latest $safeName-latest.apk --title "$safeName build #${'$'}{BUILD_NUM}" --notes "Automated Release APK build #${'$'}{BUILD_NUM}."
+          fi
+"""
+    }
+
+    suspend fun cancelActiveRunsOnBranch(fullName: String, branch: String) = withContext(Dispatchers.IO) {
+        cancelOlderRuns(fullName, branch, keepCommitSha = "")
     }
 
     private fun cancelOlderRuns(fullName: String, branch: String, keepCommitSha: String) {
