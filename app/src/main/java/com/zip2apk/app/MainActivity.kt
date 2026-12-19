@@ -72,6 +72,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         extractIncomingZip(intent)
     }
 
@@ -109,9 +110,13 @@ fun Zip2ApkScreen(
     var loadingMeta by remember { mutableStateOf(false) }
     var metaError by remember { mutableStateOf<String?>(null) }
 
-    // Wrong-repo safety net confirmation state
+    // Confirmation dialog state (only shown if ZIP doesn't match any repo in your list)
     var pendingConfirmUri by remember { mutableStateOf<Uri?>(null) }
     var pendingConfirmZipName by remember { mutableStateOf("") }
+    var dialogRepo by remember { mutableStateOf("") }
+
+    // Pending build state across "Allow unknown apps" Settings redirect
+    var pendingPermBuild by remember { mutableStateOf<Triple<Uri, String, String>?>(null) }
 
     val buildState by BuildService.state.collectAsState()
 
@@ -125,42 +130,88 @@ fun Zip2ApkScreen(
         }
     }
 
-    fun launchService(uri: Uri) {
-        if (pat.isBlank() || selectedRepo.isBlank() || selectedBranch.isBlank()) {
-            Toast.makeText(context, "Select PAT, Repo & Branch first", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
-            Toast.makeText(context, "Allow installing apps from Zip2Apk, then try again", Toast.LENGTH_LONG).show()
-            val intent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")
-            )
-            context.startActivity(intent)
-            return
-        }
+    fun startBuildServiceNow(uri: Uri, repo: String, branch: String) {
         val serviceIntent = Intent(context, BuildService::class.java).apply {
             data = uri
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            putExtra(BuildService.EXTRA_REPO, selectedRepo)
-            putExtra(BuildService.EXTRA_BRANCH, selectedBranch)
+            putExtra(BuildService.EXTRA_REPO, repo)
+            putExtra(BuildService.EXTRA_BRANCH, branch)
             putExtra(BuildService.EXTRA_ZIP_URI, uri.toString())
         }
         context.startForegroundService(serviceIntent)
     }
 
-    fun requestBuildWithSafetyCheck(uri: Uri) {
-        if (pat.isBlank() || selectedRepo.isBlank() || selectedBranch.isBlank()) {
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pending = pendingPermBuild
+        pendingPermBuild = null
+        if (pending != null) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()) {
+                startBuildServiceNow(pending.first, pending.second, pending.third)
+            } else {
+                Toast.makeText(context, "Install permission is needed to auto-install APKs", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun launchService(uri: Uri, repo: String = selectedRepo, branch: String = selectedBranch) {
+        if (pat.isBlank() || repo.isBlank() || branch.isBlank()) {
             Toast.makeText(context, "Select PAT, Repo & Branch first", Toast.LENGTH_SHORT).show()
             return
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            pendingPermBuild = Triple(uri, repo, branch)
+            Toast.makeText(context, "Allow installing apps from Zip2Apk — build will resume automatically", Toast.LENGTH_LONG).show()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            )
+            unknownSourcesLauncher.launch(intent)
+            return
+        }
+        startBuildServiceNow(uri, repo, branch)
+    }
+
+    fun requestBuildWithAutoDetect(uri: Uri) {
+        if (pat.isBlank()) {
+            Toast.makeText(context, "Set your GitHub PAT first", Toast.LENGTH_SHORT).show()
+            return
+        }
         val zipName = queryDisplayName(context, uri)
-        val repoShort = selectedRepo.substringAfter('/')
-        if (zipName.isNotBlank() && !namesRoughlyMatch(zipName, repoShort)) {
-            pendingConfirmZipName = zipName
-            pendingConfirmUri = uri
+        val matchedRepo = findBestMatchingRepo(zipName, repos)
+
+        if (matchedRepo != null) {
+            val targetRepo = matchedRepo.fullName
+            val targetBranch = if (targetRepo == selectedRepo && selectedBranch.isNotBlank()) {
+                selectedBranch
+            } else {
+                matchedRepo.defaultBranch.ifBlank { "main" }
+            }
+
+            if (targetRepo != selectedRepo) {
+                selectedRepo = targetRepo
+                selectedBranch = targetBranch
+                prefs.lastRepo = targetRepo
+                prefs.lastBranch = targetBranch
+                branches = listOf(targetBranch)
+                Toast.makeText(context, "Auto-detected $targetRepo", Toast.LENGTH_SHORT).show()
+                scope.launch {
+                    runCatching {
+                        val bList = GitHubClient(pat).listBranches(targetRepo, targetBranch)
+                        if (selectedRepo == targetRepo) branches = bList
+                    }
+                }
+            }
+            launchService(uri, targetRepo, targetBranch)
         } else {
-            launchService(uri)
+            if (selectedRepo.isBlank() || selectedBranch.isBlank()) {
+                Toast.makeText(context, "Select a repository first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            pendingConfirmZipName = zipName.ifBlank { "selected.zip" }
+            dialogRepo = selectedRepo
+            pendingConfirmUri = uri
         }
     }
 
@@ -200,17 +251,17 @@ fun Zip2ApkScreen(
         if (pat.isNotBlank()) loadRepos()
     }
 
-    // Auto-handle ZIP shared or opened with Zip2Apk
-    LaunchedEffect(incomingZipUri, selectedRepo, selectedBranch, pat) {
-        if (incomingZipUri != null && pat.isNotBlank() && selectedRepo.isNotBlank() && selectedBranch.isNotBlank() && buildState !is BuildState.Running) {
+    // Wait until repos are loaded before handling shared/opened ZIP so auto-detect has the full list
+    LaunchedEffect(incomingZipUri, repos, loadingMeta, pat) {
+        if (incomingZipUri != null && pat.isNotBlank() && repos.isNotEmpty() && !loadingMeta && buildState !is BuildState.Running) {
             val uri = incomingZipUri
             onConsumeIncomingZip()
-            requestBuildWithSafetyCheck(uri)
+            requestBuildWithAutoDetect(uri)
         }
     }
 
     val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) requestBuildWithSafetyCheck(uri)
+        if (uri != null) requestBuildWithAutoDetect(uri)
     }
 
     Scaffold(
@@ -469,15 +520,37 @@ fun Zip2ApkScreen(
         val uriToRun = pendingConfirmUri!!
         AlertDialog(
             onDismissRequest = { pendingConfirmUri = null },
-            title = { Text("Confirm Repository") },
+            title = { Text("Select Repository") },
             text = {
-                Text("Push '$pendingConfirmZipName' to '$selectedRepo' ($selectedBranch)?")
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("No exact repo match for '$pendingConfirmZipName'. Choose where to push:")
+                    DropdownField(
+                        label = "Repository",
+                        selected = dialogRepo,
+                        options = repos.map { it.fullName },
+                        enabled = true,
+                        onSelect = { dialogRepo = it }
+                    )
+                }
             },
             confirmButton = {
-                Button(onClick = {
-                    pendingConfirmUri = null
-                    launchService(uriToRun)
-                }) {
+                Button(
+                    onClick = {
+                        val targetRepo = dialogRepo
+                        val targetBranch = if (targetRepo == selectedRepo && selectedBranch.isNotBlank()) {
+                            selectedBranch
+                        } else {
+                            repos.firstOrNull { it.fullName == targetRepo }?.defaultBranch?.ifBlank { "main" } ?: "main"
+                        }
+                        selectedRepo = targetRepo
+                        selectedBranch = targetBranch
+                        prefs.lastRepo = targetRepo
+                        prefs.lastBranch = targetBranch
+                        pendingConfirmUri = null
+                        launchService(uriToRun, targetRepo, targetBranch)
+                    },
+                    enabled = dialogRepo.isNotBlank()
+                ) {
                     Text("Push & Build")
                 }
             },
@@ -527,11 +600,24 @@ private fun queryDisplayName(context: Context, uri: Uri): String {
     }.getOrDefault("")
 }
 
-private fun namesRoughlyMatch(zipName: String, repoShort: String): Boolean {
+private fun findBestMatchingRepo(zipName: String, repos: List<RepoItem>): RepoItem? {
+    if (zipName.isBlank() || repos.isEmpty()) return null
     val cleanZip = zipName.substringBeforeLast('.').lowercase().replace(Regex("[^a-z0-9]"), "")
-    val cleanRepo = repoShort.lowercase().replace(Regex("[^a-z0-9]"), "")
-    if (cleanZip.isBlank() || cleanRepo.isBlank()) return true
-    return cleanZip.contains(cleanRepo) || cleanRepo.contains(cleanZip)
+    if (cleanZip.isBlank()) return null
+
+    // Prefer exact match, then longest repo-name match inside the ZIP filename (e.g. "medukti" in "meduktiv11403")
+    val candidates = repos.mapNotNull { repo ->
+        val cleanRepo = repo.fullName.substringAfter('/').lowercase().replace(Regex("[^a-z0-9]"), "")
+        when {
+            cleanRepo.isBlank() -> null
+            cleanZip == cleanRepo -> repo to 1000
+            cleanZip.startsWith(cleanRepo) -> repo to (500 + cleanRepo.length)
+            cleanZip.contains(cleanRepo) && cleanRepo.length >= 3 -> repo to (200 + cleanRepo.length)
+            cleanRepo.contains(cleanZip) && cleanZip.length >= 3 -> repo to (100 + cleanZip.length)
+            else -> null
+        }
+    }
+    return candidates.maxByOrNull { it.second }?.first
 }
 
 private fun copyToClipboard(context: Context, text: String) {
