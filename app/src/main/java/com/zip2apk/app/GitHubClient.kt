@@ -53,11 +53,12 @@ class GitHubClient(private val pat: String) {
         .followSslRedirects(false)
         .build()
 
-    // Shorter read timeout so stalled CDN/Azure connections trigger auto-retry fast
+    // Tight read & call timeouts so stalled CDN/Azure chunks auto-retry quickly
     private val fastDownloadClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -135,7 +136,8 @@ class GitHubClient(private val pat: String) {
         zipUri: Uri,
         onProgress: (String) -> Unit
     ): PushResult = withContext(Dispatchers.IO) {
-        val workDir = File(context.cacheDir, "zip_extract_${System.currentTimeMillis()}").apply { mkdirs() }
+        val safeRepoKey = fullName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val workDir = File(context.cacheDir, "zip_extract_${safeRepoKey}_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             onProgress("Scanning & extracting ZIP...")
             val extractedPaths = mutableListOf<String>()
@@ -173,7 +175,7 @@ class GitHubClient(private val pat: String) {
                     detectedVersion = extractVersionName(file)
                 }
                 cleanPath to file
-            }.filter { (path, _) -> path.isNotBlank() && !shouldIgnore(path) }
+            }.filter { (path, _) -> path.isNotBlank() && !shouldIgnore(path) }.toMutableList()
 
             // Auto-initialize empty repository if needed
             onProgress("Checking remote repository...")
@@ -212,8 +214,8 @@ class GitHubClient(private val pat: String) {
             )
             val baseTreeSha = commitJson.getJSONObject("tree").getString("sha")
 
-            // Fetch remote tree for smart diffing + .github/ & keystore protection
-            val remoteBlobs = mutableMapOf<String, Pair<String, String>>() // path -> (sha, mode)
+            // Fetch remote tree for smart diffing + .github/ & keystore & README protection
+            val remoteBlobs = mutableMapOf<String, Triple<String, String, Long>>() // path -> (sha, mode, size)
             val treeJson = JSONObject(
                 executeJson(requestBuilder("https://api.github.com/repos/$fullName/git/trees/$baseTreeSha?recursive=1").build())
             )
@@ -222,9 +224,25 @@ class GitHubClient(private val pat: String) {
                 for (i in 0 until remoteTreeArr.length()) {
                     val item = remoteTreeArr.getJSONObject(i)
                     if (item.optString("type") == "blob") {
-                        remoteBlobs[item.getString("path")] =
-                            item.getString("sha") to item.optString("mode", "100644")
+                        remoteBlobs[item.getString("path")] = Triple(
+                            item.getString("sha"),
+                            item.optString("mode", "100644"),
+                            item.optLong("size", 0L)
+                        )
                     }
+                }
+            }
+
+            // Auto "What's What" README generator if ZIP has no README and remote has none or only a <=120B stub
+            val zipHasReadme = normalizedFiles.any { (path, _) -> path.equals("README.md", ignoreCase = true) }
+            val remoteReadmeEntry = remoteBlobs.entries.firstOrNull { it.key.equals("README.md", ignoreCase = true) }
+            if (!zipHasReadme) {
+                val remoteSize = remoteReadmeEntry?.value?.third ?: 0L
+                if (remoteReadmeEntry == null || remoteSize <= 120L) {
+                    val generatedReadme = generateAutoReadme(fullName.substringAfter('/'), normalizedFiles)
+                    val readmeFile = File(workDir, "AUTO_README.md")
+                    readmeFile.writeText(generatedReadme, Charsets.UTF_8)
+                    normalizedFiles.add("README.md" to readmeFile)
                 }
             }
 
@@ -243,18 +261,21 @@ class GitHubClient(private val pat: String) {
                 }
             }
 
-            // Protect existing .github/workflows/ and .jks/.keystore files if incoming ZIP doesn't include them
+            // Protect existing .github/workflows/, .jks/.keystore, and custom README.md if incoming ZIP omits them
             val existingLocalPaths = normalizedFiles.map { it.first }.toSet()
             val zipHasWorkflows = normalizedFiles.any { (path, _) -> path.startsWith(".github/workflows/") }
             val zipHasKeystore = normalizedFiles.any { (path, _) ->
                 path.endsWith(".jks", ignoreCase = true) || path.endsWith(".keystore", ignoreCase = true)
             }
-            for ((remotePath, shaAndMode) in remoteBlobs) {
+            val localHasReadmeNow = normalizedFiles.any { (path, _) -> path.equals("README.md", ignoreCase = true) }
+
+            for ((remotePath, meta) in remoteBlobs) {
                 if (remotePath in existingLocalPaths) continue
                 val keepWorkflow = !zipHasWorkflows && remotePath.startsWith(".github/")
                 val keepKeystore = !zipHasKeystore && (remotePath.endsWith(".jks", ignoreCase = true) || remotePath.endsWith(".keystore", ignoreCase = true))
-                if (keepWorkflow || keepKeystore) {
-                    unchanged.add(Triple(remotePath, shaAndMode.first, shaAndMode.second))
+                val keepReadme = !localHasReadmeNow && remotePath.equals("README.md", ignoreCase = true)
+                if (keepWorkflow || keepKeystore || keepReadme) {
+                    unchanged.add(Triple(remotePath, meta.first, meta.second))
                 }
             }
 
@@ -378,6 +399,129 @@ class GitHubClient(private val pat: String) {
         }
     }
 
+    private fun generateAutoReadme(repoShort: String, files: List<Pair<String, File>>): String {
+        var appName = repoShort
+        var appId: String? = null
+        var versionName: String? = null
+        var minSdk: String? = null
+        var targetSdk: String? = null
+        val permissions = linkedSetOf<String>()
+        val techStack = linkedSetOf<String>()
+        val fileMapRows = mutableListOf<Pair<String, String>>()
+
+        // 1. Parse strings.xml for app_name
+        files.firstOrNull { it.first.endsWith("res/values/strings.xml") }?.let { (_, f) ->
+            runCatching {
+                val txt = f.readText()
+                Regex("""<string\s+name="app_name"\s*>([^<]+)</string>""").find(txt)?.groupValues?.getOrNull(1)?.let {
+                    if (it.isNotBlank()) appName = it.trim()
+                }
+            }
+        }
+
+        // 2. Parse app/build.gradle(.kts)
+        files.firstOrNull { it.first.endsWith("app/build.gradle.kts") || it.first.endsWith("app/build.gradle") }?.let { (_, f) ->
+            runCatching {
+                val txt = f.readText()
+                appId = Regex("""applicationId\s*=?\s*["']([^"']+)["']""").find(txt)?.groupValues?.getOrNull(1)
+                val v = Regex("""versionName\s*=?\s*["']([^"']+)["']""").find(txt)?.groupValues?.getOrNull(1)
+                if (!v.isNullOrBlank() && !v.contains('$')) versionName = v
+                minSdk = Regex("""minSdk\s*=?\s*(\d+)""").find(txt)?.groupValues?.getOrNull(1)
+                targetSdk = Regex("""targetSdk\s*=?\s*(\d+)""").find(txt)?.groupValues?.getOrNull(1)
+
+                if (txt.contains("compose", ignoreCase = true)) techStack.add("Jetpack Compose")
+                if (txt.contains("material3", ignoreCase = true)) techStack.add("Material 3")
+                if (txt.contains("okhttp", ignoreCase = true)) techStack.add("OkHttp")
+                if (txt.contains("retrofit", ignoreCase = true)) techStack.add("Retrofit")
+                if (txt.contains("coroutines", ignoreCase = true)) techStack.add("Kotlin Coroutines")
+                if (txt.contains("room", ignoreCase = true)) techStack.add("Room Database")
+                if (txt.contains("security-crypto", ignoreCase = true)) techStack.add("EncryptedSharedPreferences")
+                if (txt.contains("coil", ignoreCase = true)) techStack.add("Coil Image Loader")
+                if (txt.contains("hilt", ignoreCase = true)) techStack.add("Hilt DI")
+                if (txt.contains("gson", ignoreCase = true) || txt.contains("serialization", ignoreCase = true)) techStack.add("JSON Serialization")
+            }
+        }
+
+        // 3. Parse AndroidManifest.xml for permissions
+        files.firstOrNull { it.first.endsWith("AndroidManifest.xml") }?.let { (_, f) ->
+            runCatching {
+                val txt = f.readText()
+                Regex("""<uses-permission\s+[^>]*android:name="([^"]+)"""").findAll(txt).forEach { m ->
+                    permissions.add(m.groupValues[1].substringAfterLast('.'))
+                }
+            }
+        }
+
+        // 4. Inspect Kotlin/Java source files and GitHub workflows for What's What table
+        val sortedFiles = files.sortedBy { it.first }
+        for ((path, f) in sortedFiles) {
+            when {
+                path.endsWith(".kt") || path.endsWith(".java") -> {
+                    val summary = runCatching {
+                        val txt = f.readText()
+                        val types = Regex("""(?:class|object|interface|enum class|data class|sealed class)\s+([A-Za-z0-9_]+)""")
+                            .findAll(txt)
+                            .map { it.groupValues[1] }
+                            .distinct()
+                            .take(5)
+                            .toList()
+                        val composables = Regex("""@Composable\s+(?:private\s+|internal\s+)?fun\s+([A-Za-z0-9_]+)""")
+                            .findAll(txt)
+                            .map { it.groupValues[1] }
+                            .distinct()
+                            .take(4)
+                            .toList()
+
+                        val parts = mutableListOf<String>()
+                        if (types.isNotEmpty()) parts.add("Defines ${types.joinToString(", ") { "`$it`" }}")
+                        if (composables.isNotEmpty()) parts.add("UI: ${composables.joinToString(", ") { "`$it()`" }}")
+                        if (parts.isEmpty()) "Source module" else parts.joinToString(" • ")
+                    }.getOrDefault("Source module")
+                    fileMapRows.add(path to summary)
+                }
+                path.startsWith(".github/workflows/") && (path.endsWith(".yml") || path.endsWith(".yaml")) -> {
+                    val wfName = runCatching {
+                        Regex("""^name:\s*(.+)$""", RegexOption.MULTILINE).find(f.readText())?.groupValues?.getOrNull(1)?.trim()
+                    }.getOrNull()
+                    fileMapRows.add(path to "GitHub Actions workflow${if (!wfName.isNullOrBlank()) ": **$wfName**" else ""}")
+                }
+            }
+        }
+
+        val sb = StringBuilder()
+        sb.append("# $appName\n\n")
+        sb.append("*Auto-documented by Zip2Apk.*\n\n")
+
+        sb.append("## App Overview\n\n")
+        if (!appId.isNullOrBlank()) sb.append("- **Package ID:** `$appId`\n")
+        if (!versionName.isNullOrBlank()) sb.append("- **Version:** `$versionName`\n")
+        if (!minSdk.isNullOrBlank() || !targetSdk.isNullOrBlank()) {
+            sb.append("- **SDK:** Min `${minSdk ?: "?"}` / Target `${targetSdk ?: "?"}`\n")
+        }
+        if (techStack.isNotEmpty()) {
+            sb.append("- **Tech Stack:** ${techStack.joinToString(", ")}\n")
+        }
+        sb.append("\n")
+
+        if (permissions.isNotEmpty()) {
+            sb.append("## Permissions\n\n")
+            permissions.forEach { sb.append("- `$it`\n") }
+            sb.append("\n")
+        }
+
+        if (fileMapRows.isNotEmpty()) {
+            sb.append("## What's What (File Map)\n\n")
+            sb.append("| File | Role |\n")
+            sb.append("| :--- | :--- |\n")
+            for ((p, desc) in fileMapRows.take(40)) {
+                sb.append("| `$p` | $desc |\n")
+            }
+            sb.append("\n")
+        }
+
+        return sb.toString()
+    }
+
     private fun cancelOlderRuns(fullName: String, branch: String, keepCommitSha: String) {
         runCatching {
             val (code, raw) = executeRaw(
@@ -456,21 +600,21 @@ class GitHubClient(private val pat: String) {
 
         val finalRunId = runId ?: throw IllegalStateException("Timed out waiting for GitHub Actions run.")
 
-        val apkFile = File(cacheDir, "zip2apk_update.apk")
+        val safeRepoKey = fullName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val apkFile = File(cacheDir, "${safeRepoKey}_update.apk")
         if (apkFile.exists()) apkFile.delete()
 
-        // FAST PATH: Prefer direct Release APK from GitHub's global Fastly CDN (skips slow Azure ZIP + unzip)
+        // FAST PATH: Prefer direct Release APK from GitHub's global Fastly CDN
         val releaseAssetApiUrl = findMatchingReleaseApkAssetUrl(fullName, commitSha)
         if (releaseAssetApiUrl != null) {
             try {
                 onProgress("Fetching Release APK (Fast CDN)...")
                 val signedCdnUrl = resolveSignedDownloadUrl(releaseAssetApiUrl, acceptOctetStream = true)
-                downloadFileFast(signedCdnUrl, apkFile, cacheDir, onProgress)
+                downloadFileFast(signedCdnUrl, apkFile, cacheDir, safeRepoKey, onProgress)
                 if (apkFile.exists() && apkFile.length() > 1024L) {
                     return@withContext apkFile
                 }
             } catch (_: Exception) {
-                // Fall back to Actions Artifact seamlessly if Release CDN fails
                 if (apkFile.exists()) apkFile.delete()
             }
         }
@@ -498,12 +642,12 @@ class GitHubClient(private val pat: String) {
         }
 
         val artifactDownloadUrl = chosenArtifact.getString("archive_download_url")
-        val artifactZip = File(cacheDir, "artifact_download.zip")
+        val artifactZip = File(cacheDir, "${safeRepoKey}_artifact.zip")
         if (artifactZip.exists()) artifactZip.delete()
 
         try {
             val signedArtifactUrl = resolveSignedDownloadUrl(artifactDownloadUrl, acceptOctetStream = false)
-            downloadFileFast(signedArtifactUrl, artifactZip, cacheDir, onProgress)
+            downloadFileFast(signedArtifactUrl, artifactZip, cacheDir, safeRepoKey, onProgress)
 
             if (!artifactZip.exists() || artifactZip.length() < 4L) {
                 throw IllegalStateException("Downloaded artifact ZIP is empty.")
@@ -588,16 +732,16 @@ class GitHubClient(private val pat: String) {
         url: String,
         destFile: File,
         cacheDir: File,
+        safeRepoKey: String,
         onProgress: (String) -> Unit
     ) {
-        // Probe total size & HTTP Range support with a 1-byte range request
         var totalSize = -1L
         var supportsRange = false
         runCatching {
             val probeReq = Request.Builder().url(url).header("Range", "bytes=0-0").build()
             fastDownloadClient.newCall(probeReq).execute().use { resp ->
                 if (resp.code == 206) {
-                    val contentRange = resp.header("Content-Range").orEmpty() // e.g. "bytes 0-0/6789012"
+                    val contentRange = resp.header("Content-Range").orEmpty()
                     val parsed = contentRange.substringAfter('/', "").toLongOrNull()
                     if (parsed != null && parsed > 0L) {
                         totalSize = parsed
@@ -613,18 +757,20 @@ class GitHubClient(private val pat: String) {
         if (supportsRange && totalSize > 512L * 1024L) {
             val threads = 4
             val chunkSize = totalSize / threads
-            val partFiles = List(threads) { idx -> File(cacheDir, "dl_part_${System.currentTimeMillis()}_$idx.tmp") }
+            val stamp = System.currentTimeMillis()
+            val partFiles = List(threads) { idx -> File(cacheDir, "${safeRepoKey}_part_${stamp}_$idx.tmp") }
             val downloadedBytes = AtomicLong(0L)
             val startMs = System.currentTimeMillis()
             val lastReportMs = AtomicLong(0L)
 
-            fun reportProgress(force: Boolean = false) {
+            fun reportProgress() {
                 val now = System.currentTimeMillis()
                 val prev = lastReportMs.get()
-                if (!force && now - prev < 500L) return
-                if (!lastReportMs.compareAndSet(prev, now) && !force) return
+                if (now - prev < 600L) return
+                if (!lastReportMs.compareAndSet(prev, now)) return
                 val done = downloadedBytes.get().coerceAtMost(totalSize)
-                val pct = ((done * 100L) / totalSize).toInt().coerceIn(0, 100)
+                // Cap at 99% during active download so we never fire a redundant 100% notification right before Ready
+                val pct = ((done * 100L) / totalSize).toInt().coerceIn(0, 99)
                 val elapsedSec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
                 val kbps = (done / 1024.0) / elapsedSec
                 val speedStr = if (kbps >= 1024.0) {
@@ -651,12 +797,11 @@ class GitHubClient(private val pat: String) {
                                 end = rangeEnd,
                                 partFile = partFile,
                                 downloadedBytes = downloadedBytes,
-                                onTick = { reportProgress(false) }
+                                onTick = { reportProgress() }
                             )
                         }
                     }.awaitAll()
                 }
-                reportProgress(true)
 
                 // Assemble parts into destination file
                 FileOutputStream(destFile).use { fos ->
@@ -695,13 +840,13 @@ class GitHubClient(private val pat: String) {
                             fos.write(buf, 0, read)
                             done += read
                             val now = System.currentTimeMillis()
-                            if (now - lastReport >= 500L) {
+                            if (now - lastReport >= 600L) {
                                 lastReport = now
                                 val elapsedSec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
                                 val kbps = (done / 1024.0) / elapsedSec
                                 val doneMb = done / (1024.0 * 1024.0)
                                 if (total > 0L) {
-                                    val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
+                                    val pct = ((done * 100L) / total).toInt().coerceIn(0, 99)
                                     val totalMb = total / (1024.0 * 1024.0)
                                     onProgress(String.format(Locale.US, "Downloading APK: %d%% (%.1f/%.1f MB • %.0f KB/s)", pct, doneMb, totalMb, kbps))
                                 } else {
@@ -745,8 +890,8 @@ class GitHubClient(private val pat: String) {
                     .header("Range", "bytes=$resumeStart-$end")
                     .build()
                 fastDownloadClient.newCall(req).execute().use { resp ->
-                    if (resp.code != 206 && resp.code != 200) {
-                        throw IllegalStateException("Range chunk HTTP ${resp.code}")
+                    if (resp.code != 206) {
+                        throw IllegalStateException("Range chunk expected HTTP 206, got ${resp.code}")
                     }
                     val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty chunk stream")
                     FileOutputStream(partFile, currentOffset > 0L).use { fos ->

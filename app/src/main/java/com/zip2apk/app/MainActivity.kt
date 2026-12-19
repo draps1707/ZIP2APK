@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -118,7 +120,10 @@ fun Zip2ApkScreen(
     // Pending build state across "Allow unknown apps" Settings redirect
     var pendingPermBuild by remember { mutableStateOf<Triple<Uri, String, String>?>(null) }
 
-    val buildState by BuildService.state.collectAsState()
+    val buildsMap by BuildService.builds.collectAsState()
+    val sortedBuilds = remember(buildsMap) {
+        buildsMap.values.sortedByDescending { it.updatedAt }
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -251,9 +256,9 @@ fun Zip2ApkScreen(
         if (pat.isNotBlank()) loadRepos()
     }
 
-    // Wait until repos are loaded before handling shared/opened ZIP so auto-detect has the full list
+    // Handle shared/opened ZIP immediately (even while other repos are already building!)
     LaunchedEffect(incomingZipUri, repos, loadingMeta, pat) {
-        if (incomingZipUri != null && pat.isNotBlank() && repos.isNotEmpty() && !loadingMeta && buildState !is BuildState.Running) {
+        if (incomingZipUri != null && pat.isNotBlank() && repos.isNotEmpty() && !loadingMeta) {
             val uri = incomingZipUri
             onConsumeIncomingZip()
             requestBuildWithAutoDetect(uri)
@@ -271,13 +276,13 @@ fun Zip2ApkScreen(
                 actions = {
                     IconButton(
                         onClick = { showNewRepoDialog = true },
-                        enabled = pat.isNotBlank() && !loadingMeta && buildState !is BuildState.Running
+                        enabled = pat.isNotBlank() && !loadingMeta
                     ) {
                         Icon(Icons.Default.Add, contentDescription = "Create New Repository")
                     }
                     IconButton(
                         onClick = { loadRepos() },
-                        enabled = pat.isNotBlank() && !loadingMeta && buildState !is BuildState.Running
+                        enabled = pat.isNotBlank() && !loadingMeta
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh Repositories")
                     }
@@ -305,7 +310,7 @@ fun Zip2ApkScreen(
                 label = "Repository",
                 selected = selectedRepo,
                 options = repos.map { it.fullName },
-                enabled = !loadingMeta && buildState !is BuildState.Running,
+                enabled = !loadingMeta,
                 onSelect = { repoName ->
                     selectedRepo = repoName
                     prefs.lastRepo = repoName
@@ -330,7 +335,7 @@ fun Zip2ApkScreen(
                 label = "Branch",
                 selected = selectedBranch,
                 options = branches,
-                enabled = !loadingMeta && buildState !is BuildState.Running,
+                enabled = !loadingMeta,
                 onSelect = { b ->
                     selectedBranch = b
                     prefs.lastBranch = b
@@ -341,7 +346,7 @@ fun Zip2ApkScreen(
 
             Button(
                 onClick = { zipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) },
-                enabled = pat.isNotBlank() && selectedRepo.isNotBlank() && selectedBranch.isNotBlank() && buildState !is BuildState.Running,
+                enabled = pat.isNotBlank() && selectedRepo.isNotBlank() && selectedBranch.isNotBlank(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(60.dp),
@@ -352,122 +357,9 @@ fun Zip2ApkScreen(
                 Text("Pick ZIP & Build", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             }
 
-            when (val s = buildState) {
-                is BuildState.Idle -> {}
-                is BuildState.Running -> {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                            Text(s.message, fontSize = 14.sp)
-                        }
-                    }
-                }
-                is BuildState.Ready -> {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text("Release APK Ready", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                            Button(
-                                onClick = { BuildService.launchInstaller(context, s.apkFile) },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Install / Update APK")
-                            }
-                        }
-                    }
-                }
-                is BuildState.PushedNoWorkflow -> {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text("Code Pushed", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                            Text(
-                                "Uploaded to ${s.repo}, but no .github/workflows/ file was found to build an APK.",
-                                fontSize = 13.sp
-                            )
-                            TextButton(onClick = { BuildService.resetState() }) {
-                                Text("OK")
-                            }
-                        }
-                    }
-                }
-                is BuildState.Error -> {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(s.summary, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
-
-                            if (!s.details.isNullOrBlank()) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 260.dp)
-                                        .background(Color(0xFF0B1120), RoundedCornerShape(10.dp))
-                                        .padding(12.dp)
-                                        .verticalScroll(rememberScrollState())
-                                ) {
-                                    Text(
-                                        text = s.details,
-                                        fontSize = 11.sp,
-                                        lineHeight = 15.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = Color(0xFFFCA5A5)
-                                    )
-                                }
-                            }
-
-                            val copyPayload = s.geminiPrompt ?: s.summary
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Button(
-                                    onClick = { copyToClipboard(context, copyPayload) },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Copy for Gemini")
-                                }
-                                OutlinedButton(
-                                    onClick = { shareText(context, copyPayload) },
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Icon(Icons.Default.Share, contentDescription = "Share", modifier = Modifier.size(18.dp))
-                                }
-                            }
-
-                            TextButton(
-                                onClick = { BuildService.resetState() },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Dismiss")
-                            }
-                        }
-                    }
-                }
+            // Stacked live cards for parallel multi-repo builds
+            sortedBuilds.forEach { item ->
+                BuildStatusCard(item = item, context = context)
             }
         }
     }
@@ -592,6 +484,106 @@ fun Zip2ApkScreen(
     }
 }
 
+@Composable
+private fun BuildStatusCard(item: RepoBuildItem, context: Context) {
+    val repoShort = item.repo.substringAfter('/')
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "$repoShort (${item.branch})",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (item.state !is BuildState.Running) {
+                    IconButton(
+                        onClick = { BuildService.dismissRepo(item.repo) },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Dismiss", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            when (val s = item.state) {
+                is BuildState.Running -> {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(s.message, fontSize = 13.sp)
+                }
+                is BuildState.Ready -> {
+                    Text("Release APK Ready", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
+                    Button(
+                        onClick = { BuildService.launchInstaller(context, s.apkFile) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Install / Update $repoShort")
+                    }
+                }
+                is BuildState.PushedNoWorkflow -> {
+                    Text(
+                        "Uploaded to ${s.repo}, but no .github/workflows/ file was found to build an APK.",
+                        fontSize = 13.sp
+                    )
+                }
+                is BuildState.Error -> {
+                    Text(s.summary, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                    if (!s.details.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 240.dp)
+                                .background(Color(0xFF0B1120), RoundedCornerShape(10.dp))
+                                .padding(12.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            Text(
+                                text = s.details,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFFFCA5A5)
+                            )
+                        }
+                    }
+                    val copyPayload = s.geminiPrompt ?: s.summary
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { copyToClipboard(context, copyPayload) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy for Gemini")
+                        }
+                        OutlinedButton(
+                            onClick = { shareText(context, copyPayload) },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = "Share", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun queryDisplayName(context: Context, uri: Uri): String {
     return runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
@@ -605,7 +597,6 @@ private fun findBestMatchingRepo(zipName: String, repos: List<RepoItem>): RepoIt
     val cleanZip = zipName.substringBeforeLast('.').lowercase().replace(Regex("[^a-z0-9]"), "")
     if (cleanZip.isBlank()) return null
 
-    // Prefer exact match, then longest repo-name match inside the ZIP filename (e.g. "medukti" in "meduktiv11403")
     val candidates = repos.mapNotNull { repo ->
         val cleanRepo = repo.fullName.substringAfter('/').lowercase().replace(Regex("[^a-z0-9]"), "")
         when {

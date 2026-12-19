@@ -1,6 +1,6 @@
 # Zip2Apk
 
-**ZIP on your phone → Smart Diff Push → GitHub Actions Release Build → Auto-Download → Native Android Installer.**
+**ZIP on your phone → Auto-Detect Repo → Smart Diff Push → GitHub Actions Release Build → 4x Parallel Download → Native Android Installer.**
 
 A zero-bloat, ad-free Android utility for turning any Android project `.zip` into an installed, signed Release APK in ~60 seconds—without opening a browser, running Git commands, or taking screenshots of build errors.
 
@@ -9,18 +9,17 @@ A zero-bloat, ad-free Android utility for turning any Android project `.zip` int
 ## Core Features
 
 - **1-Screen Minimal UI:** Repo picker, Branch picker (auto-remembered), and one big **Pick ZIP & Build** button.
-- **Create New Repo In-App (`+`):** Starting a brand-new app? Tap `+` in the top bar, type a name, and Zip2Apk creates and selects the GitHub repo automatically—no browser needed.
-- **Share / Open-With Support:** Tap **Share → Zip2Apk** or **Open with → Zip2Apk** on any `.zip` file to start building immediately.
-- **No-Size-Limit Streaming & Smart Diffing:** Streams ZIPs directly to cache, strips wrapper folders, ignores junk (`build/`, `.gradle/`, `.git/`, `.idea/`), skips unchanged files via Git SHA-1, uploads normal files 6-way in parallel, and throttles >5 MB files sequentially to avoid OOM crashes.
-- **Automated Commit Messages:** Auto-formats commits as `RepoName • vX.Y • 19 Dec 2026, 01:15 AM` by reading `versionName` from Gradle.
-- **Background Foreground Service + Auto-Installer:** Monitors the GitHub Actions run in the background, downloads the signed Release APK, and opens Android's native **Install / Update** dialog automatically.
-- **Built-in Error Extractor + 1-Tap "Copy for Gemini":** When a build fails, Zip2Apk fetches the failed job log, strips timestamps and Gradle noise, extracts the exact compiler/Gradle error, and lets you copy or share a ready-to-paste fix prompt in one tap.
+- **Parallel Multi-Repo Builds:** Push a ZIP to one repo and immediately push another ZIP to a different repo without waiting—each build gets its own live card, separate APK file, and separate notification.
+- **True Auto-Detect Repo & Standalone Window (`singleTask`):** Open or Share any `.zip` from Gemini, Chrome, or Files—Zip2Apk opens in its own window, matches the ZIP name to your repo automatically, and starts pushing immediately.
+- **Auto "What's What" README Generator:** If a pushed project has no `README.md` (or only a stub), Zip2Apk automatically generates a structured `README.md` with App Info, Permissions, Tech Stack, and a "What's What" file map of every Kotlin/Java file and workflow.
+- **Create New Repo In-App (`+`):** Tap `+` in the top bar, type a name, and Zip2Apk creates and selects the GitHub repo automatically.
+- **Fast 4-Thread CDN Downloads:** Prefers direct Release APKs from GitHub's Fastly CDN (with Artifact fallback), splits downloads across 4 parallel HTTP `Range` streams, shows live MB/s progress, and auto-retries stalled chunks.
+- **Built-in Error Extractor + 1-Tap "Copy for Gemini":** When a build fails, Zip2Apk fetches the failed job log, strips noise, extracts the exact compiler/Gradle error, and lets you copy or share a ready-to-paste fix prompt in one tap.
 - **Built-in Safeguards:**
-  - **Wrong-Repo Safety Net:** Prompts for confirmation if the ZIP filename doesn't match the selected repository.
-  - **`.github/` Protection:** Automatically preserves existing `.github/workflows/` files on GitHub if your uploaded ZIP doesn't include them.
-  - **Auto-Init Empty Repos:** Silently initializes brand-new empty repositories without throwing a `409` error.
-  - **Instant No-Workflow Check:** Notifies you immediately if a repo has no GitHub Actions workflow instead of polling.
-  - **Auto-Cancel Older Builds:** Cancels older queued/running builds on the same branch so your latest push compiles right away.
+  - **Bundled Permanent Keystore (`app/release.jks`):** Seamless in-place Release updates without uninstalling.
+  - **`.github/` & Keystore Protection:** Automatically preserves existing `.github/workflows/` and `.jks`/`.keystore` files on GitHub if an incoming ZIP omits them.
+  - **Auto-Init Empty Repos & Instant No-Workflow Check.**
+  - **Auto-Cancel Older Builds** on the same branch when you push a quick fix.
 
 ---
 
@@ -28,33 +27,9 @@ A zero-bloat, ad-free Android utility for turning any Android project `.zip` int
 
 | File | Purpose |
 | :--- | :--- |
-| `app/src/main/java/com/zip2apk/app/MainActivity.kt` | Minimal Jetpack Compose UI, repo/branch selectors, `+` new-repo creator, refresh button, Share/Open-With ZIP receiver, wrong-repo guard, and the 1-tap **Copy for Gemini** error card. |
-| `app/src/main/java/com/zip2apk/app/GitHubClient.kt` | Repo creation, streaming ZIP extractor, Git SHA-1 diffing, memory-safe parallel blob uploader, Actions status poller, reliable `ZipFile` APK artifact downloader, and Gradle/Kotlin error log extractor. |
-| `app/src/main/java/com/zip2apk/app/BuildService.kt` | Foreground service that runs the push → build → download pipeline in the background, updates notifications, and launches Android's package installer via `FileProvider`. |
-| `app/src/main/java/com/zip2apk/app/Prefs.kt` | Encrypted local storage (`EncryptedSharedPreferences`) for your GitHub Personal Access Token (PAT) and last-used repository/branch. |
-| `.github/workflows/build.yml` | Fast GitHub Actions workflow using Gradle caching, `-x lint -x test`, auto-incrementing `versionCode` (`github.run_number`), and fast Deflate artifacts. |
+| `app/src/main/java/com/zip2apk/app/MainActivity.kt` | Minimal Jetpack Compose UI, auto-detect repo matcher, stacked parallel build cards, `+` new-repo creator, Share/Open-With receiver, and 1-tap **Copy for Gemini** error card. |
+| `app/src/main/java/com/zip2apk/app/GitHubClient.kt` | Repo creation, streaming ZIP extractor, Auto "What's What" README generator, Git SHA-1 diffing, memory-safe parallel uploader, Actions poller, 4-thread CDN/Artifact downloader, and error log parser. |
+| `app/src/main/java/com/zip2apk/app/BuildService.kt` | Multi-repo Foreground Service managing concurrent build jobs, isolated per-repo APK files, and separate per-repo completion/error notifications. |
+| `app/src/main/java/com/zip2apk/app/Prefs.kt` | Encrypted local storage (`EncryptedSharedPreferences`) for your GitHub PAT and last-used repository/branch. |
+| `.github/workflows/build.yml` | Fast cached Gradle Release APK builder with auto-incrementing `versionCode`/`versionName` and Rolling `latest` Release publisher. |
 | `.github/workflows/generate-keystore.yml` | 1-click workflow to generate a permanent `.jks` signing keystore and its `KEYSTORE_BASE64.txt` directly inside GitHub. |
-
----
-
-## Quick Setup
-
-### 1. GitHub Personal Access Token (PAT)
-Tap the ⚙️ icon in Zip2Apk and paste your PAT:
-- **Classic PAT:** `repo` and `workflow` scopes.
-- **Fine-grained PAT:** `Administration (Read & Write)` (for creating new repos), `Contents (Read & Write)`, and `Actions (Read & Write)`.
-
-### 2. Permanent Release Signing (So Updates Never Ask to Uninstall)
-1. Go to **Actions → Generate Permanent Keystore → Run workflow**.
-2. Download the `permanent-keystore` artifact and open `KEYSTORE_BASE64.txt`.
-3. Add these 4 secrets under **Settings → Secrets and variables → Actions**:
-   - `KEYSTORE_BASE64` — contents of `KEYSTORE_BASE64.txt`
-   - `KEYSTORE_PASSWORD` — password you entered
-   - `KEY_ALIAS` — alias you entered
-   - `KEY_PASSWORD` — password you entered
-
-*(If these secrets are not set, `build.yml` automatically falls back to a temporary keystore so builds still succeed.)*
-
-### 3. Android Permissions
-- **Notifications:** Shows live build progress and alerts when the APK is ready (or if a build fails).
-- **Install unknown apps:** Required once so Zip2Apk can trigger Android's native installer.

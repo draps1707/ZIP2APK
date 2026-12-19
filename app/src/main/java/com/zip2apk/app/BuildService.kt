@@ -13,17 +13,20 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 sealed class BuildState {
-    data object Idle : BuildState()
     data class Running(val message: String) : BuildState()
     data class Ready(val apkFile: File) : BuildState()
     data class PushedNoWorkflow(val repo: String) : BuildState()
@@ -34,9 +37,18 @@ sealed class BuildState {
     ) : BuildState()
 }
 
+data class RepoBuildItem(
+    val repo: String,
+    val branch: String,
+    val state: BuildState,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
 class BuildService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val activeMessages = ConcurrentHashMap<String, String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -51,56 +63,86 @@ class BuildService : Service() {
         val zipUri = intent.data ?: intent.getStringExtra(EXTRA_ZIP_URI)?.let { Uri.parse(it) } ?: return START_NOT_STICKY
         val pat = Prefs(this).pat
 
-        val notif = buildNotification("Starting Zip2Apk...", ongoing = true)
+        // Cancel any previous in-flight build for the SAME repo (other repos keep running in parallel)
+        activeJobs.remove(repo)?.cancel()
+        activeMessages[repo] = "Preparing ZIP..."
+        setRepoState(repo, branch, BuildState.Running("Preparing ZIP..."))
+
+        // Clear any old Ready/Error alert for this specific repo
+        getSystemService(NotificationManager::class.java).cancel(alertNotifIdFor(repo))
+
+        val notif = buildProgressNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            startForeground(PROGRESS_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            startForeground(NOTIF_ID, notif)
+            startForeground(PROGRESS_NOTIF_ID, notif)
         }
 
-        scope.launch {
+        val job = scope.launch {
             try {
                 val gh = GitHubClient(pat)
                 val update: (String) -> Unit = { msg ->
-                    _state.value = BuildState.Running(msg)
-                    notifyProgress(msg, ongoing = true)
+                    activeMessages[repo] = msg
+                    setRepoState(repo, branch, BuildState.Running(msg))
+                    refreshForegroundProgress()
                 }
 
-                update("Preparing ZIP...")
                 val pushResult = gh.pushZip(this@BuildService, repo, branch, zipUri, update)
 
                 if (!pushResult.hasWorkflow) {
-                    _state.value = BuildState.PushedNoWorkflow(repo)
-                    notifyInfo("Code pushed to $repo (no build workflow found)")
+                    setRepoState(repo, branch, BuildState.PushedNoWorkflow(repo))
+                    notifyInfo(repo, "Code pushed to ${repo.substringAfter('/')} (no build workflow found)")
                     return@launch
                 }
 
                 val apkFile = gh.waitForBuildAndDownloadApk(repo, branch, pushResult.commitSha, cacheDir, update)
 
-                _state.value = BuildState.Ready(apkFile)
-                notifyReady(apkFile)
+                setRepoState(repo, branch, BuildState.Ready(apkFile))
+                notifyReady(repo, apkFile)
                 launchInstaller(this@BuildService, apkFile)
+            } catch (_: CancellationException) {
+                // Replaced by a newer push to the same repo
             } catch (e: BuildFailedException) {
-                _state.value = BuildState.Error(
-                    summary = e.summary,
-                    details = e.extractedLog,
-                    geminiPrompt = e.geminiPrompt
+                setRepoState(
+                    repo,
+                    branch,
+                    BuildState.Error(
+                        summary = e.summary,
+                        details = e.extractedLog,
+                        geminiPrompt = e.geminiPrompt
+                    )
                 )
-                notifyFailure("Build Failed — Tap to copy error for Gemini")
+                notifyFailure(repo, "Build Failed — Tap to copy error for Gemini")
             } catch (e: Exception) {
                 val err = e.message ?: "Unknown error"
-                _state.value = BuildState.Error(
-                    summary = err,
-                    details = null,
-                    geminiPrompt = "Zip2Apk error in $repo: $err"
+                setRepoState(
+                    repo,
+                    branch,
+                    BuildState.Error(
+                        summary = err,
+                        details = null,
+                        geminiPrompt = "Zip2Apk error in $repo: $err"
+                    )
                 )
-                notifyFailure("Error: $err")
+                notifyFailure(repo, "Error: $err")
             } finally {
-                stopForeground(STOP_FOREGROUND_DETACH)
-                stopSelf()
+                activeMessages.remove(repo)
+                val currentJob = coroutineContext[Job]
+                if (currentJob != null) {
+                    activeJobs.remove(repo, currentJob)
+                }
+                if (activeJobs.isEmpty()) {
+                    // Cleanly remove the progress notification so it can NEVER get stuck at 100%
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    getSystemService(NotificationManager::class.java).cancel(PROGRESS_NOTIF_ID)
+                    stopSelf()
+                } else {
+                    refreshForegroundProgress()
+                }
             }
         }
 
+        activeJobs[repo] = job
         return START_NOT_STICKY
     }
 
@@ -112,93 +154,128 @@ class BuildService : Service() {
     private fun createChannel() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Zip2Apk Builds", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, "Zip2Apk Active Builds", NotificationManager.IMPORTANCE_LOW)
         )
         nm.createNotificationChannel(
             NotificationChannel(ALERT_CHANNEL_ID, "APK Ready & Errors", NotificationManager.IMPORTANCE_HIGH)
         )
     }
 
-    private fun buildNotification(text: String, ongoing: Boolean): Notification {
+    private fun buildProgressNotification(): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val entries = activeMessages.entries.toList()
+        val title: String
+        val body: String
+        when (entries.size) {
+            0 -> {
+                title = "Zip2Apk"
+                body = "Working..."
+            }
+            1 -> {
+                val (r, msg) = entries.first()
+                title = "Zip2Apk • ${r.substringAfter('/')}"
+                body = msg
+            }
+            else -> {
+                title = "Zip2Apk • Building ${entries.size} apps"
+                body = entries.joinToString(" | ") { "${it.key.substringAfter('/')}: ${it.value}" }
+            }
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("Zip2Apk")
-            .setContentText(text)
-            .setOngoing(ongoing)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
             .setContentIntent(openIntent)
             .build()
     }
 
-    private fun notifyProgress(text: String, ongoing: Boolean) {
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text, ongoing))
+    private fun refreshForegroundProgress() {
+        if (activeJobs.isNotEmpty()) {
+            getSystemService(NotificationManager::class.java)
+                .notify(PROGRESS_NOTIF_ID, buildProgressNotification())
+        }
     }
 
-    private fun notifyReady(apkFile: File) {
+    private fun alertNotifIdFor(repo: String): Int = 2000 + (repo.hashCode() and 0x7FFF)
+
+    private fun notifyReady(repo: String, apkFile: File) {
+        val id = alertNotifIdFor(repo)
+        val repoShort = repo.substringAfter('/')
         val installIntent = createInstallIntent(this, apkFile)
         val pi = PendingIntent.getActivity(
-            this, 1, installIntent,
+            this, id, installIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Release APK Ready")
+            .setContentTitle("$repoShort APK Ready")
             .setContentText("Tap to install / update")
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif)
+        getSystemService(NotificationManager::class.java).notify(id, notif)
     }
 
-    private fun notifyInfo(text: String) {
+    private fun notifyInfo(repo: String, text: String) {
+        val id = alertNotifIdFor(repo)
         val openIntent = PendingIntent.getActivity(
-            this, 3,
+            this, id,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle("Zip2Apk")
+            .setContentTitle("Zip2Apk • ${repo.substringAfter('/')}")
             .setContentText(text)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
             .build()
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif)
+        getSystemService(NotificationManager::class.java).notify(id, notif)
     }
 
-    private fun notifyFailure(text: String) {
+    private fun notifyFailure(repo: String, text: String) {
+        val id = alertNotifIdFor(repo)
         val openIntent = PendingIntent.getActivity(
-            this, 2,
+            this, id,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_error)
-            .setContentTitle("Zip2Apk Build Failed")
+            .setContentTitle("${repo.substringAfter('/')} Build Failed")
             .setContentText(text)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
             .build()
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif)
+        getSystemService(NotificationManager::class.java).notify(id, notif)
     }
 
     companion object {
         private const val CHANNEL_ID = "zip2apk_progress"
         private const val ALERT_CHANNEL_ID = "zip2apk_alerts"
-        private const val NOTIF_ID = 1001
+        private const val PROGRESS_NOTIF_ID = 1001
         const val EXTRA_REPO = "extra_repo"
         const val EXTRA_BRANCH = "extra_branch"
         const val EXTRA_ZIP_URI = "extra_zip_uri"
 
-        private val _state = MutableStateFlow<BuildState>(BuildState.Idle)
-        val state: StateFlow<BuildState> = _state
+        private val _builds = MutableStateFlow<Map<String, RepoBuildItem>>(emptyMap())
+        val builds: StateFlow<Map<String, RepoBuildItem>> = _builds
 
-        fun resetState() {
-            _state.value = BuildState.Idle
+        private fun setRepoState(repo: String, branch: String, state: BuildState) {
+            _builds.update { current ->
+                current + (repo to RepoBuildItem(repo = repo, branch = branch, state = state))
+            }
+        }
+
+        fun dismissRepo(repo: String) {
+            _builds.update { current -> current - repo }
         }
 
         fun createInstallIntent(context: Context, apkFile: File): Intent {
@@ -218,7 +295,7 @@ class BuildService : Service() {
             try {
                 context.startActivity(createInstallIntent(context, apkFile))
             } catch (_: Exception) {
-                // Background launch may be restricted on some OEMs; notification tap handles it.
+                // Background launch may be restricted on some OEMs; per-repo notification tap handles it.
             }
         }
     }
