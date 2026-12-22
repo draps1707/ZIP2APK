@@ -33,6 +33,15 @@ data class RepoItem(val fullName: String, val defaultBranch: String)
 
 data class PushResult(val commitSha: String, val hasWorkflow: Boolean)
 
+data class RemoteApkSource(
+    val marker: String,
+    val updatedAt: String,
+    val label: String,
+    val releaseAssetUrl: String? = null,
+    val actionRunId: Long? = null,
+    val inProgressRunId: Long? = null
+)
+
 class BuildFailedException(
     val summary: String,
     val extractedLog: String,
@@ -679,14 +688,24 @@ jobs:
         var runId: Long? = null
         val startTime = System.currentTimeMillis()
 
-        // Wait up to 15 minutes total
+        // Wait up to 15 minutes total (resilient to brief DNS / Wi-Fi hiccups)
+        var consecutiveNetErrors = 0
         while (System.currentTimeMillis() - startTime < 15 * 60 * 1000L) {
             delay(5000)
-            val runsJson = JSONObject(
-                executeJson(
-                    requestBuilder("https://api.github.com/repos/$fullName/actions/runs?branch=$branch&per_page=6").build()
+            val runsJson = try {
+                val j = JSONObject(
+                    executeJson(
+                        requestBuilder("https://api.github.com/repos/$fullName/actions/runs?branch=$branch&per_page=6").build()
+                    )
                 )
-            )
+                consecutiveNetErrors = 0
+                j
+            } catch (e: Exception) {
+                consecutiveNetErrors++
+                if (consecutiveNetErrors >= 10) throw e
+                onProgress("Network hiccup — retrying (${consecutiveNetErrors}/10)...")
+                continue
+            }
             val runs = runsJson.optJSONArray("workflow_runs") ?: JSONArray()
             var targetRun: JSONObject? = null
             for (i in 0 until runs.length()) {
@@ -747,6 +766,292 @@ jobs:
         val artifactsJson = JSONObject(
             executeJson(
                 requestBuilder("https://api.github.com/repos/$fullName/actions/runs/$finalRunId/artifacts").build()
+            )
+        )
+        val artifacts = artifactsJson.optJSONArray("artifacts") ?: JSONArray()
+        if (artifacts.length() == 0) {
+            throw IllegalStateException("Build succeeded, but no APK artifact was uploaded.")
+        }
+
+        var chosenArtifact = artifacts.getJSONObject(0)
+        for (i in 0 until artifacts.length()) {
+            val a = artifacts.getJSONObject(i)
+            val name = a.optString("name").lowercase(Locale.US)
+            if (name.contains("apk") || name.contains("release")) {
+                chosenArtifact = a
+                break
+            }
+        }
+
+        val artifactDownloadUrl = chosenArtifact.getString("archive_download_url")
+        val artifactZip = File(cacheDir, "${safeRepoKey}_artifact.zip")
+        if (artifactZip.exists()) artifactZip.delete()
+
+        try {
+            val signedArtifactUrl = resolveSignedDownloadUrl(artifactDownloadUrl, acceptOctetStream = false)
+            downloadFileFast(signedArtifactUrl, artifactZip, cacheDir, safeRepoKey, onProgress)
+
+            if (!artifactZip.exists() || artifactZip.length() < 4L) {
+                throw IllegalStateException("Downloaded artifact ZIP is empty.")
+            }
+
+            onProgress("Extracting Release APK...")
+            val foundNames = mutableListOf<String>()
+            ZipFile(artifactZip).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    if (!entry.isDirectory) {
+                        foundNames.add(entry.name)
+                        if (entry.name.endsWith(".apk", ignoreCase = true)) {
+                            zf.getInputStream(entry).use { zis ->
+                                FileOutputStream(apkFile).use { fos ->
+                                    zis.copyTo(fos, 64 * 1024)
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (!apkFile.exists() || apkFile.length() == 0L) {
+                throw IllegalStateException("No .apk file found inside downloaded artifact (entries: ${foundNames.joinToString()}).")
+            }
+        } finally {
+            if (artifactZip.exists()) artifactZip.delete()
+        }
+
+        apkFile
+    }
+
+    suspend fun inspectLatestApkSource(fullName: String): RemoteApkSource? = withContext(Dispatchers.IO) {
+        var inProgressRunId: Long? = null
+        var inProgressLabel = "Active build"
+        var latestSuccessRunId: Long? = null
+        var latestSuccessUpdatedAt = ""
+
+        // 1. Check latest GitHub Actions runs (catches active builds & artifact-only builds)
+        runCatching {
+            val (code, raw) = executeRaw(
+                requestBuilder("https://api.github.com/repos/$fullName/actions/runs?per_page=5").build()
+            )
+            if (code in 200..299) {
+                val runs = JSONObject(raw).optJSONArray("workflow_runs") ?: JSONArray()
+                for (i in 0 until runs.length()) {
+                    val r = runs.getJSONObject(i)
+                    val status = r.optString("status")
+                    val conclusion = r.optString("conclusion")
+                    val id = r.getLong("id")
+                    val runNum = r.optInt("run_number", 0)
+                    val updatedAt = r.optString("updated_at", "")
+                    if (inProgressRunId == null && (status == "in_progress" || status == "queued" || status == "waiting")) {
+                        inProgressRunId = id
+                        inProgressLabel = if (runNum > 0) "Active build #$runNum" else "Active build"
+                    }
+                    if (latestSuccessRunId == null && status == "completed" && conclusion == "success") {
+                        latestSuccessRunId = id
+                        latestSuccessUpdatedAt = updatedAt
+                    }
+                }
+            }
+        }
+
+        if (inProgressRunId != null) {
+            return@withContext RemoteApkSource(
+                marker = "run:$inProgressRunId",
+                updatedAt = "",
+                label = inProgressLabel,
+                inProgressRunId = inProgressRunId
+            )
+        }
+
+        // 2. Check GitHub Releases (catches Antigravity direct APK releases, versioned releases, & rolling latest)
+        var bestReleaseAssetUrl: String? = null
+        var bestReleaseMarker: String? = null
+        var bestReleaseUpdatedAt = ""
+        var bestReleaseLabel = "Release APK"
+
+        runCatching {
+            val (code, raw) = executeRaw(
+                requestBuilder("https://api.github.com/repos/$fullName/releases?per_page=5").build()
+            )
+            if (code in 200..299) {
+                val releases = JSONArray(raw)
+                for (i in 0 until releases.length()) {
+                    val rel = releases.getJSONObject(i)
+                    if (rel.optBoolean("draft", false)) continue
+                    val relName = rel.optString("name").ifBlank { rel.optString("tag_name", "Release") }
+                    val assets = rel.optJSONArray("assets") ?: continue
+                    for (j in 0 until assets.length()) {
+                        val asset = assets.getJSONObject(j)
+                        val name = asset.optString("name")
+                        if (name.endsWith(".apk", ignoreCase = true)) {
+                            val assetId = asset.getLong("id")
+                            val assetUpdated = asset.optString("updated_at").ifBlank { rel.optString("published_at", "") }
+                            if (bestReleaseAssetUrl == null || assetUpdated > bestReleaseUpdatedAt) {
+                                bestReleaseAssetUrl = asset.getString("url")
+                                bestReleaseUpdatedAt = assetUpdated
+                                bestReleaseMarker = "rel:$assetId:$assetUpdated"
+                                bestReleaseLabel = "$relName ($name)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Pick the freshest source (prefer Release CDN when available and at least as recent as Actions)
+        if (bestReleaseAssetUrl != null && bestReleaseMarker != null) {
+            if (latestSuccessRunId == null || bestReleaseUpdatedAt >= latestSuccessUpdatedAt) {
+                return@withContext RemoteApkSource(
+                    marker = bestReleaseMarker!!,
+                    updatedAt = bestReleaseUpdatedAt,
+                    label = bestReleaseLabel,
+                    releaseAssetUrl = bestReleaseAssetUrl
+                )
+            }
+        }
+
+        if (latestSuccessRunId != null) {
+            return@withContext RemoteApkSource(
+                marker = "run:$latestSuccessRunId",
+                updatedAt = latestSuccessUpdatedAt,
+                label = "Latest Actions build",
+                actionRunId = latestSuccessRunId
+            )
+        }
+
+        if (bestReleaseAssetUrl != null && bestReleaseMarker != null) {
+            return@withContext RemoteApkSource(
+                marker = bestReleaseMarker!!,
+                updatedAt = bestReleaseUpdatedAt,
+                label = bestReleaseLabel,
+                releaseAssetUrl = bestReleaseAssetUrl
+            )
+        }
+
+        null
+    }
+
+    suspend fun fetchLatestApk(
+        fullName: String,
+        cacheDir: File,
+        onProgress: (String) -> Unit
+    ): Pair<File, String> = withContext(Dispatchers.IO) {
+        onProgress("Checking GitHub Releases & Actions...")
+        val source = inspectLatestApkSource(fullName)
+            ?: throw IllegalStateException("No Release APK or completed Actions build found in $fullName.")
+
+        val safeRepoKey = fullName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val apkFile = File(cacheDir, "${safeRepoKey}_update.apk")
+        if (apkFile.exists()) apkFile.delete()
+
+        when {
+            source.inProgressRunId != null -> {
+                val downloaded = waitForRunIdAndDownloadApk(fullName, source.inProgressRunId, cacheDir, onProgress)
+                val finalMarker = inspectLatestApkSource(fullName)?.marker ?: source.marker
+                downloaded to finalMarker
+            }
+            source.releaseAssetUrl != null -> {
+                onProgress("Fetching ${source.label} (Fast CDN)...")
+                val signedCdnUrl = resolveSignedDownloadUrl(source.releaseAssetUrl, acceptOctetStream = true)
+                downloadFileFast(signedCdnUrl, apkFile, cacheDir, safeRepoKey, onProgress)
+                if (!apkFile.exists() || apkFile.length() < 1024L) {
+                    throw IllegalStateException("Downloaded Release APK is empty.")
+                }
+                apkFile to source.marker
+            }
+            source.actionRunId != null -> {
+                val downloaded = downloadArtifactFromRunId(fullName, source.actionRunId, cacheDir, onProgress)
+                downloaded to source.marker
+            }
+            else -> throw IllegalStateException("No downloadable APK found in $fullName.")
+        }
+    }
+
+    private suspend fun waitForRunIdAndDownloadApk(
+        fullName: String,
+        runId: Long,
+        cacheDir: File,
+        onProgress: (String) -> Unit
+    ): File = withContext(Dispatchers.IO) {
+        val startTime = System.currentTimeMillis()
+        var consecutiveNetErrors = 0
+        var headSha = ""
+
+        while (System.currentTimeMillis() - startTime < 15 * 60 * 1000L) {
+            val runJson = try {
+                val j = JSONObject(
+                    executeJson(requestBuilder("https://api.github.com/repos/$fullName/actions/runs/$runId").build())
+                )
+                consecutiveNetErrors = 0
+                j
+            } catch (e: Exception) {
+                consecutiveNetErrors++
+                if (consecutiveNetErrors >= 10) throw e
+                onProgress("Network hiccup — retrying (${consecutiveNetErrors}/10)...")
+                delay(5000)
+                continue
+            }
+
+            val status = runJson.optString("status")
+            val conclusion = runJson.optString("conclusion")
+            headSha = runJson.optString("head_sha", headSha)
+            val elapsed = (System.currentTimeMillis() - startTime) / 1000
+
+            when (status) {
+                "completed" -> {
+                    if (conclusion != "success") {
+                        onProgress("Build failed ($conclusion). Fetching error log...")
+                        throw fetchAndFormatBuildError(fullName, runId, conclusion)
+                    }
+                    break
+                }
+                "in_progress" -> onProgress("Attached to live build on GitHub (${elapsed}s)...")
+                else -> onProgress("Build $status (${elapsed}s)...")
+            }
+            delay(5000)
+        }
+
+        val safeRepoKey = fullName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val apkFile = File(cacheDir, "${safeRepoKey}_update.apk")
+        if (apkFile.exists()) apkFile.delete()
+
+        // Prefer Fast CDN Release if this run published one
+        if (headSha.isNotBlank()) {
+            val releaseAssetApiUrl = findMatchingReleaseApkAssetUrl(fullName, headSha)
+            if (releaseAssetApiUrl != null) {
+                try {
+                    onProgress("Fetching Release APK (Fast CDN)...")
+                    val signedCdnUrl = resolveSignedDownloadUrl(releaseAssetApiUrl, acceptOctetStream = true)
+                    downloadFileFast(signedCdnUrl, apkFile, cacheDir, safeRepoKey, onProgress)
+                    if (apkFile.exists() && apkFile.length() > 1024L) {
+                        return@withContext apkFile
+                    }
+                } catch (_: Exception) {
+                    if (apkFile.exists()) apkFile.delete()
+                }
+            }
+        }
+
+        downloadArtifactFromRunId(fullName, runId, cacheDir, onProgress)
+    }
+
+    private suspend fun downloadArtifactFromRunId(
+        fullName: String,
+        runId: Long,
+        cacheDir: File,
+        onProgress: (String) -> Unit
+    ): File = withContext(Dispatchers.IO) {
+        val safeRepoKey = fullName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val apkFile = File(cacheDir, "${safeRepoKey}_update.apk")
+        if (apkFile.exists()) apkFile.delete()
+
+        onProgress("Fetching APK artifact...")
+        val artifactsJson = JSONObject(
+            executeJson(
+                requestBuilder("https://api.github.com/repos/$fullName/actions/runs/$runId/artifacts").build()
             )
         )
         val artifacts = artifactsJson.optJSONArray("artifacts") ?: JSONArray()

@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -49,6 +50,7 @@ class BuildService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeMessages = ConcurrentHashMap<String, String>()
+    private var watchJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -58,49 +60,59 @@ class BuildService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val repo = intent?.getStringExtra(EXTRA_REPO) ?: return START_NOT_STICKY
-        val branch = intent.getStringExtra(EXTRA_BRANCH) ?: ""
-        val pat = Prefs(this).pat
+        val action = intent?.action
+        val repo = intent?.getStringExtra(EXTRA_REPO).orEmpty()
+        val branch = intent?.getStringExtra(EXTRA_BRANCH).orEmpty()
+        val prefs = Prefs(this)
+        val pat = prefs.pat
 
-        if (intent.action == ACTION_CANCEL) {
-            activeJobs.remove(repo)?.cancel()
-            activeMessages.remove(repo)
-            dismissRepo(repo)
-            getSystemService(NotificationManager::class.java).cancel(alertNotifIdFor(repo))
+        when (action) {
+            ACTION_STOP_WATCH -> {
+                watchJob?.cancel()
+                watchJob = null
+                _watchedRepo.value = null
+                checkStopIfIdle()
+                return START_NOT_STICKY
+            }
 
-            if (pat.isNotBlank() && branch.isNotBlank()) {
-                CoroutineScope(Dispatchers.IO).launch {
-                    runCatching { GitHubClient(pat).cancelActiveRunsOnBranch(repo, branch) }
+            ACTION_START_WATCH -> {
+                if (repo.isBlank() || pat.isBlank()) return START_NOT_STICKY
+                startWatchLoop(repo, branch.ifBlank { "main" }, pat, prefs)
+                return START_NOT_STICKY
+            }
+
+            ACTION_CANCEL -> {
+                if (repo.isBlank()) return START_NOT_STICKY
+                activeJobs.remove(repo)?.cancel()
+                activeMessages.remove(repo)
+                dismissRepo(repo)
+                getSystemService(NotificationManager::class.java).cancel(alertNotifIdFor(repo))
+
+                if (pat.isNotBlank() && branch.isNotBlank()) {
+                    CoroutineScope(Dispatchers.IO).launch {
+                        runCatching { GitHubClient(pat).cancelActiveRunsOnBranch(repo, branch) }
+                    }
                 }
+                checkStopIfIdle()
+                return START_NOT_STICKY
             }
 
-            if (activeJobs.isEmpty()) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                getSystemService(NotificationManager::class.java).cancel(PROGRESS_NOTIF_ID)
-                stopSelf()
-            } else {
-                refreshForegroundProgress()
+            ACTION_FETCH_LATEST -> {
+                if (repo.isBlank() || pat.isBlank()) return START_NOT_STICKY
+                startFetchLatestJob(repo, branch.ifBlank { "latest" }, pat, prefs)
+                return START_NOT_STICKY
             }
-            return START_NOT_STICKY
         }
 
-        if (branch.isBlank()) return START_NOT_STICKY
-        val zipUri = intent.data ?: intent.getStringExtra(EXTRA_ZIP_URI)?.let { Uri.parse(it) } ?: return START_NOT_STICKY
+        // Default action: Push ZIP & Build
+        if (repo.isBlank() || branch.isBlank() || pat.isBlank()) return START_NOT_STICKY
+        val zipUri = intent?.data ?: intent?.getStringExtra(EXTRA_ZIP_URI)?.let { Uri.parse(it) } ?: return START_NOT_STICKY
 
-        // Cancel any previous in-flight build for the SAME repo (other repos keep running in parallel)
         activeJobs.remove(repo)?.cancel()
         activeMessages[repo] = "Preparing ZIP..."
         setRepoState(repo, branch, BuildState.Running("Preparing ZIP..."))
-
-        // Clear any old Ready/Error alert for this specific repo
         getSystemService(NotificationManager::class.java).cancel(alertNotifIdFor(repo))
-
-        val notif = buildProgressNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(PROGRESS_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(PROGRESS_NOTIF_ID, notif)
-        }
+        ensureForeground()
 
         val job = scope.launch {
             try {
@@ -120,6 +132,11 @@ class BuildService : Service() {
                 }
 
                 val apkFile = gh.waitForBuildAndDownloadApk(repo, branch, pushResult.commitSha, cacheDir, update)
+
+                // Record marker so Live Watcher won't re-download the build we just installed
+                runCatching {
+                    gh.inspectLatestApkSource(repo)?.marker?.let { prefs.setLastApkMarker(repo, it) }
+                }
 
                 setRepoState(repo, branch, BuildState.Ready(apkFile))
                 notifyReady(repo, apkFile)
@@ -155,14 +172,7 @@ class BuildService : Service() {
                 if (currentJob != null) {
                     activeJobs.remove(repo, currentJob)
                 }
-                if (activeJobs.isEmpty()) {
-                    // Cleanly remove the progress notification so it can NEVER get stuck at 100%
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    getSystemService(NotificationManager::class.java).cancel(PROGRESS_NOTIF_ID)
-                    stopSelf()
-                } else {
-                    refreshForegroundProgress()
-                }
+                checkStopIfIdle()
             }
         }
 
@@ -170,15 +180,143 @@ class BuildService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun startFetchLatestJob(repo: String, branch: String, pat: String, prefs: Prefs) {
+        activeJobs.remove(repo)?.cancel()
+        activeMessages[repo] = "Checking GitHub Releases & Actions..."
+        setRepoState(repo, branch, BuildState.Running("Checking GitHub Releases & Actions..."))
+        getSystemService(NotificationManager::class.java).cancel(alertNotifIdFor(repo))
+        ensureForeground()
+
+        val job = scope.launch {
+            try {
+                val gh = GitHubClient(pat)
+                val update: (String) -> Unit = { msg ->
+                    activeMessages[repo] = msg
+                    setRepoState(repo, branch, BuildState.Running(msg))
+                    refreshForegroundProgress()
+                }
+                val (apkFile, marker) = gh.fetchLatestApk(repo, cacheDir, update)
+                if (marker.isNotBlank()) {
+                    prefs.setLastApkMarker(repo, marker)
+                }
+                setRepoState(repo, branch, BuildState.Ready(apkFile))
+                notifyReady(repo, apkFile)
+                launchInstaller(this@BuildService, apkFile)
+            } catch (_: CancellationException) {
+                // Canceled
+            } catch (e: BuildFailedException) {
+                setRepoState(
+                    repo,
+                    branch,
+                    BuildState.Error(
+                        summary = e.summary,
+                        details = e.extractedLog,
+                        geminiPrompt = e.geminiPrompt
+                    )
+                )
+                notifyFailure(repo, "Build Failed — Tap to copy error for Gemini")
+            } catch (e: Exception) {
+                val err = e.message ?: "Unknown error"
+                setRepoState(
+                    repo,
+                    branch,
+                    BuildState.Error(
+                        summary = err,
+                        details = null,
+                        geminiPrompt = "Zip2Apk fetch error in $repo: $err"
+                    )
+                )
+                notifyFailure(repo, "Fetch error: $err")
+            } finally {
+                activeMessages.remove(repo)
+                val currentJob = coroutineContext[Job]
+                if (currentJob != null) {
+                    activeJobs.remove(repo, currentJob)
+                }
+                checkStopIfIdle()
+            }
+        }
+
+        activeJobs[repo] = job
+    }
+
+    private fun startWatchLoop(repo: String, branch: String, pat: String, prefs: Prefs) {
+        watchJob?.cancel()
+        _watchedRepo.value = repo
+        ensureForeground()
+
+        watchJob = scope.launch {
+            val gh = GitHubClient(pat)
+            var lastActivityMs = System.currentTimeMillis()
+            val idleTimeoutMs = 60L * 60L * 1000L // Auto-stop after 60 min idle to save battery
+
+            // Establish initial baseline if never fetched before so we don't re-pull an ancient APK
+            var lastSeenMarker = prefs.getLastApkMarker(repo)
+            if (lastSeenMarker.isBlank()) {
+                runCatching {
+                    val current = gh.inspectLatestApkSource(repo)
+                    // If a live build is ALREADY running when user turns Watch ON, grab it immediately!
+                    if (current != null && current.inProgressRunId == null) {
+                        lastSeenMarker = current.marker
+                        prefs.setLastApkMarker(repo, lastSeenMarker)
+                    }
+                }
+            }
+
+            try {
+                while (System.currentTimeMillis() - lastActivityMs < idleTimeoutMs) {
+                    if (!activeJobs.containsKey(repo)) {
+                        val latest = runCatching { gh.inspectLatestApkSource(repo) }.getOrNull()
+                        if (latest != null && latest.marker.isNotBlank() && latest.marker != lastSeenMarker) {
+                            lastSeenMarker = latest.marker
+                            lastActivityMs = System.currentTimeMillis()
+                            startFetchLatestJob(repo, branch, pat, prefs)
+                        }
+                    } else {
+                        lastActivityMs = System.currentTimeMillis()
+                    }
+                    delay(15_000L)
+                }
+            } finally {
+                val me = coroutineContext[Job]
+                if (watchJob == me) {
+                    watchJob = null
+                    _watchedRepo.value = null
+                    checkStopIfIdle()
+                }
+            }
+        }
+    }
+
+    private fun ensureForeground() {
+        val notif = buildProgressNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(PROGRESS_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(PROGRESS_NOTIF_ID, notif)
+        }
+    }
+
+    private fun checkStopIfIdle() {
+        if (activeJobs.isEmpty() && watchJob == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            getSystemService(NotificationManager::class.java).cancel(PROGRESS_NOTIF_ID)
+            stopSelf()
+        } else {
+            refreshForegroundProgress()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        _watchedRepo.value = null
         scope.cancel()
     }
 
     private fun createChannel() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Zip2Apk Active Builds", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, "Zip2Apk Active Builds & Watcher", NotificationManager.IMPORTANCE_LOW)
         )
         nm.createNotificationChannel(
             NotificationChannel(ALERT_CHANNEL_ID, "APK Ready & Errors", NotificationManager.IMPORTANCE_HIGH)
@@ -192,21 +330,26 @@ class BuildService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val entries = activeMessages.entries.toList()
+        val watching = _watchedRepo.value
         val title: String
         val body: String
-        when (entries.size) {
-            0 -> {
-                title = "Zip2Apk"
-                body = "Working..."
-            }
-            1 -> {
+        when {
+            entries.size == 1 -> {
                 val (r, msg) = entries.first()
                 title = "Zip2Apk • ${r.substringAfter('/')}"
                 body = msg
             }
-            else -> {
+            entries.size > 1 -> {
                 title = "Zip2Apk • Building ${entries.size} apps"
                 body = entries.joinToString(" | ") { "${it.key.substringAfter('/')}: ${it.value}" }
+            }
+            watching != null -> {
+                title = "Zip2Apk • Live Watching"
+                body = "Auto-fetching new APKs from ${watching.substringAfter('/')}"
+            }
+            else -> {
+                title = "Zip2Apk"
+                body = "Working..."
             }
         }
 
@@ -221,7 +364,7 @@ class BuildService : Service() {
     }
 
     private fun refreshForegroundProgress() {
-        if (activeJobs.isNotEmpty()) {
+        if (activeJobs.isNotEmpty() || watchJob != null) {
             getSystemService(NotificationManager::class.java)
                 .notify(PROGRESS_NOTIF_ID, buildProgressNotification())
         }
@@ -286,12 +429,18 @@ class BuildService : Service() {
         private const val ALERT_CHANNEL_ID = "zip2apk_alerts"
         private const val PROGRESS_NOTIF_ID = 1001
         const val ACTION_CANCEL = "com.zip2apk.app.ACTION_CANCEL"
+        const val ACTION_FETCH_LATEST = "com.zip2apk.app.ACTION_FETCH_LATEST"
+        const val ACTION_START_WATCH = "com.zip2apk.app.ACTION_START_WATCH"
+        const val ACTION_STOP_WATCH = "com.zip2apk.app.ACTION_STOP_WATCH"
         const val EXTRA_REPO = "extra_repo"
         const val EXTRA_BRANCH = "extra_branch"
         const val EXTRA_ZIP_URI = "extra_zip_uri"
 
         private val _builds = MutableStateFlow<Map<String, RepoBuildItem>>(emptyMap())
         val builds: StateFlow<Map<String, RepoBuildItem>> = _builds
+
+        private val _watchedRepo = MutableStateFlow<String?>(null)
+        val watchedRepo: StateFlow<String?> = _watchedRepo
 
         private fun setRepoState(repo: String, branch: String, state: BuildState) {
             _builds.update { current ->
@@ -310,6 +459,33 @@ class BuildService : Service() {
                     action = ACTION_CANCEL
                     putExtra(EXTRA_REPO, repo)
                     putExtra(EXTRA_BRANCH, branch)
+                }
+                context.startService(intent)
+            }
+        }
+
+        fun fetchLatest(context: Context, repo: String, branch: String) {
+            val intent = Intent(context, BuildService::class.java).apply {
+                action = ACTION_FETCH_LATEST
+                putExtra(EXTRA_REPO, repo)
+                putExtra(EXTRA_BRANCH, branch)
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun startWatch(context: Context, repo: String, branch: String) {
+            val intent = Intent(context, BuildService::class.java).apply {
+                action = ACTION_START_WATCH
+                putExtra(EXTRA_REPO, repo)
+                putExtra(EXTRA_BRANCH, branch)
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun stopWatch(context: Context) {
+            runCatching {
+                val intent = Intent(context, BuildService::class.java).apply {
+                    action = ACTION_STOP_WATCH
                 }
                 context.startService(intent)
             }

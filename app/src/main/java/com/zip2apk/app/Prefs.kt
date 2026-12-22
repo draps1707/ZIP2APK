@@ -32,4 +32,11 @@ class Prefs(context: Context) {
     var lastBranch: String
         get() = prefs.getString("last_branch", "") ?: ""
         set(value) = prefs.edit().putString("last_branch", value).apply()
+
+    fun getLastApkMarker(repo: String): String =
+        prefs.getString("apk_marker_$repo", "") ?: ""
+
+    fun setLastApkMarker(repo: String, marker: String) {
+        prefs.edit().putString("apk_marker_$repo", marker).apply()
+    }
 }

@@ -8,7 +8,8 @@ A zero-bloat, ad-free Android utility for turning any Android project `.zip` int
 
 ## Core Features
 
-- **1-Screen Minimal UI:** Repo picker, Branch picker (auto-remembered), and one big **Pick ZIP & Build** button.
+- **1-Screen Minimal UI:** Repo picker, Branch picker (auto-remembered), **Pick ZIP & Build**, and **Fetch Latest APK**.
+- **Antigravity / Auto-Fetch + Live Watcher:** Tap **Fetch Latest APK** anytime to pull the newest Release APK or attach to a running GitHub Actions build; tap the top-bar bell icon to auto-watch a repo every 15s and auto-download/install the moment a new APK lands.
 - **Parallel Multi-Repo Builds + Instant Cancel:** Push a ZIP to one repo and immediately push another ZIP to a different repo without waiting—each build gets its own live card, cancel (`✕`) button (cancels both locally and on GitHub Actions), separate APK file, and separate notification.
 - **True Auto-Detect Repo & Standalone Window (`singleTask`):** Open or Share any `.zip` from Gemini, Chrome, or Files—Zip2Apk opens in its own window, matches the ZIP name to your repo automatically, and starts pushing immediately.
 - **Auto-Inject `build.yml` for Raw Android ZIPs:** Push a raw Android project ZIP to a brand-new repo with no workflow—Zip2Apk automatically injects a cached Release `build.yml` (with auto-signing for unsigned APKs and Rolling `latest` Release publishing).

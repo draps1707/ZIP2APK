@@ -27,6 +27,9 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -126,6 +129,8 @@ fun Zip2ApkScreen(
     val sortedBuilds = remember(buildsMap) {
         buildsMap.values.sortedByDescending { it.updatedAt }
     }
+    val watchedRepo by BuildService.watchedRepo.collectAsState()
+    val isWatchingSelected = watchedRepo != null && watchedRepo == selectedRepo
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -181,6 +186,23 @@ fun Zip2ApkScreen(
             return
         }
         startBuildServiceNow(uri, repo, branch)
+    }
+
+    fun launchFetchLatest() {
+        if (pat.isBlank() || selectedRepo.isBlank()) {
+            Toast.makeText(context, "Select PAT & Repo first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(context, "Allow installing apps from Zip2Apk, then tap Fetch again", Toast.LENGTH_LONG).show()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            )
+            context.startActivity(intent)
+            return
+        }
+        BuildService.fetchLatest(context, selectedRepo, selectedBranch.ifBlank { "main" })
     }
 
     fun requestBuildWithAutoDetect(uri: Uri) {
@@ -280,6 +302,24 @@ fun Zip2ApkScreen(
                 title = { Text("Zip2Apk", fontWeight = FontWeight.Bold) },
                 actions = {
                     IconButton(
+                        onClick = {
+                            if (isWatchingSelected) {
+                                BuildService.stopWatch(context)
+                                Toast.makeText(context, "Live Watcher stopped", Toast.LENGTH_SHORT).show()
+                            } else if (selectedRepo.isNotBlank()) {
+                                BuildService.startWatch(context, selectedRepo, selectedBranch.ifBlank { "main" })
+                                Toast.makeText(context, "Live watching ${selectedRepo.substringAfter('/')} for new APKs", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        enabled = pat.isNotBlank() && selectedRepo.isNotBlank()
+                    ) {
+                        Icon(
+                            imageVector = if (isWatchingSelected) Icons.Default.NotificationsActive else Icons.Default.NotificationsNone,
+                            contentDescription = "Live Watch for Releases",
+                            tint = if (isWatchingSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground
+                        )
+                    }
+                    IconButton(
                         onClick = { showNewRepoDialog = true },
                         enabled = pat.isNotBlank() && !loadingMeta
                     ) {
@@ -360,6 +400,48 @@ fun Zip2ApkScreen(
                 Icon(Icons.Default.UploadFile, contentDescription = null)
                 Spacer(Modifier.width(10.dp))
                 Text("Pick ZIP & Build", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            }
+
+            OutlinedButton(
+                onClick = { launchFetchLatest() },
+                enabled = pat.isNotBlank() && selectedRepo.isNotBlank(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Icon(Icons.Default.Download, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Fetch Latest APK", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            }
+
+            if (watchedRepo != null) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0C2D48))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Live watching ${watchedRepo!!.substringAfter('/')} for new APKs...",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { BuildService.stopWatch(context) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text("Stop", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
 
             // Stacked live cards for parallel multi-repo builds
