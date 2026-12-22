@@ -99,21 +99,7 @@ class BuildService : Service() {
 
             ACTION_FETCH_LATEST -> {
                 if (repo.isBlank() || pat.isBlank()) return START_NOT_STICKY
-                startFetchLatestJob(repo, branch.ifBlank { "main" }, pat, prefs)
-                return START_NOT_STICKY
-            }
-
-            ACTION_RETRY_BUILD -> {
-                if (repo.isBlank() || pat.isBlank()) return START_NOT_STICKY
-                startRetryBuildJob(repo, branch.ifBlank { "main" }, pat, prefs)
-                return START_NOT_STICKY
-            }
-
-            ACTION_DOWNLOAD_HISTORY -> {
-                if (repo.isBlank() || pat.isBlank()) return START_NOT_STICKY
-                val assetUrl = intent.getStringExtra(EXTRA_RELEASE_ASSET_URL)
-                val runId = intent.getLongExtra(EXTRA_ACTION_RUN_ID, -1L).takeIf { it > 0L }
-                startDownloadHistoryJob(repo, branch.ifBlank { "history" }, assetUrl, runId, pat)
+                startFetchLatestJob(repo, branch.ifBlank { "latest" }, pat, prefs)
                 return START_NOT_STICKY
             }
         }
@@ -209,7 +195,7 @@ class BuildService : Service() {
                     setRepoState(repo, branch, BuildState.Running(msg))
                     refreshForegroundProgress()
                 }
-                val (apkFile, marker) = gh.fetchLatestApk(repo, branch, cacheDir, update)
+                val (apkFile, marker) = gh.fetchLatestApk(repo, cacheDir, update)
                 if (marker.isNotBlank()) {
                     prefs.setLastApkMarker(repo, marker)
                 }
@@ -251,82 +237,6 @@ class BuildService : Service() {
             }
         }
 
-        activeJobs[repo] = job
-    }
-
-    private fun startRetryBuildJob(repo: String, branch: String, pat: String, prefs: Prefs) {
-        activeJobs.remove(repo)?.cancel()
-        activeMessages[repo] = "Retrying build on $branch..."
-        setRepoState(repo, branch, BuildState.Running("Retrying build on $branch..."))
-        getSystemService(NotificationManager::class.java).cancel(alertNotifIdFor(repo))
-        ensureForeground()
-
-        val job = scope.launch {
-            try {
-                val gh = GitHubClient(pat)
-                val update: (String) -> Unit = { msg ->
-                    activeMessages[repo] = msg
-                    setRepoState(repo, branch, BuildState.Running(msg))
-                    refreshForegroundProgress()
-                }
-                val (apkFile, marker) = gh.triggerOrRepairAndBuild(repo, branch, cacheDir, update)
-                if (marker.isNotBlank()) prefs.setLastApkMarker(repo, marker)
-                setRepoState(repo, branch, BuildState.Ready(apkFile))
-                notifyReady(repo, apkFile)
-                launchInstaller(this@BuildService, apkFile)
-            } catch (_: CancellationException) {
-            } catch (e: BuildFailedException) {
-                setRepoState(repo, branch, BuildState.Error(e.summary, e.extractedLog, e.geminiPrompt))
-                notifyFailure(repo, "Build Failed — Tap to copy error for AI")
-            } catch (e: Exception) {
-                val err = e.message ?: "Unknown error"
-                setRepoState(repo, branch, BuildState.Error(err, null, "Zip2Apk error in $repo ($branch): $err"))
-                notifyFailure(repo, "Error: $err")
-            } finally {
-                activeMessages.remove(repo)
-                coroutineContext[Job]?.let { activeJobs.remove(repo, it) }
-                checkStopIfIdle()
-            }
-        }
-        activeJobs[repo] = job
-    }
-
-    private fun startDownloadHistoryJob(
-        repo: String,
-        label: String,
-        releaseAssetUrl: String?,
-        actionRunId: Long?,
-        pat: String
-    ) {
-        activeJobs.remove(repo)?.cancel()
-        activeMessages[repo] = "Downloading $label..."
-        setRepoState(repo, label, BuildState.Running("Downloading $label..."))
-        getSystemService(NotificationManager::class.java).cancel(alertNotifIdFor(repo))
-        ensureForeground()
-
-        val job = scope.launch {
-            try {
-                val gh = GitHubClient(pat)
-                val update: (String) -> Unit = { msg ->
-                    activeMessages[repo] = msg
-                    setRepoState(repo, label, BuildState.Running(msg))
-                    refreshForegroundProgress()
-                }
-                val apkFile = gh.downloadHistoryBuild(repo, releaseAssetUrl, actionRunId, cacheDir, update)
-                setRepoState(repo, label, BuildState.Ready(apkFile))
-                notifyReady(repo, apkFile)
-                launchInstaller(this@BuildService, apkFile)
-            } catch (_: CancellationException) {
-            } catch (e: Exception) {
-                val err = e.message ?: "Unknown error"
-                setRepoState(repo, label, BuildState.Error(err, null, "Zip2Apk rollback error in $repo: $err"))
-                notifyFailure(repo, "Rollback error: $err")
-            } finally {
-                activeMessages.remove(repo)
-                coroutineContext[Job]?.let { activeJobs.remove(repo, it) }
-                checkStopIfIdle()
-            }
-        }
         activeJobs[repo] = job
     }
 
@@ -519,11 +429,7 @@ class BuildService : Service() {
         private const val ALERT_CHANNEL_ID = "zip2apk_alerts"
         private const val PROGRESS_NOTIF_ID = 1001
         const val ACTION_CANCEL = "com.zip2apk.app.ACTION_CANCEL"
-                const val ACTION_FETCH_LATEST = "com.zip2apk.app.ACTION_FETCH_LATEST"
-        const val ACTION_RETRY_BUILD = "com.zip2apk.app.ACTION_RETRY_BUILD"
-        const val ACTION_DOWNLOAD_HISTORY = "com.zip2apk.app.ACTION_DOWNLOAD_HISTORY"
-        const val EXTRA_RELEASE_ASSET_URL = "extra_release_asset_url"
-        const val EXTRA_ACTION_RUN_ID = "extra_action_run_id" 
+        const val ACTION_FETCH_LATEST = "com.zip2apk.app.ACTION_FETCH_LATEST"
         const val ACTION_START_WATCH = "com.zip2apk.app.ACTION_START_WATCH"
         const val ACTION_STOP_WATCH = "com.zip2apk.app.ACTION_STOP_WATCH"
         const val EXTRA_REPO = "extra_repo"
@@ -583,30 +489,6 @@ class BuildService : Service() {
                 }
                 context.startService(intent)
             }
-        }
-
-        fun retryBuild(context: Context, repo: String, branch: String) {
-            val intent = Intent(context, BuildService::class.java).apply {
-                action = ACTION_RETRY_BUILD
-                putExtra(EXTRA_REPO, repo)
-                putExtra(EXTRA_BRANCH, branch)
-            }
-            context.startForegroundService(intent)
-        }
-
-        fun downloadHistory(context: Context, repo: String, item: HistoryBuildItem) {
-            val intent = Intent(context, BuildService::class.java).apply {
-                action = ACTION_DOWNLOAD_HISTORY
-                putExtra(EXTRA_REPO, repo)
-                putExtra(EXTRA_BRANCH, item.title)
-                if (!item.releaseAssetUrl.isNullOrBlank()) {
-                    putExtra(EXTRA_RELEASE_ASSET_URL, item.releaseAssetUrl)
-                }
-                if (item.actionRunId != null) {
-                    putExtra(EXTRA_ACTION_RUN_ID, item.actionRunId)
-                }
-            }
-            context.startForegroundService(intent)
         }
 
         fun createInstallIntent(context: Context, apkFile: File): Intent {

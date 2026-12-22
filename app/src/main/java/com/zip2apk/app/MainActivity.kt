@@ -16,7 +16,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,10 +27,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.CallMerge
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.UploadFile
@@ -43,7 +39,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -121,15 +116,6 @@ fun Zip2ApkScreen(
     var selectedBranch by remember { mutableStateOf(prefs.lastBranch) }
     var loadingMeta by remember { mutableStateOf(false) }
     var metaError by remember { mutableStateOf<String?>(null) }
-
-    // v13: Latest commit line, newer branch alert, merge conflict, and rollback history
-    var latestCommit by remember { mutableStateOf<BranchCommitInfo?>(null) }
-    var newerBranchAlert by remember { mutableStateOf<BranchCommitInfo?>(null) }
-    var merging by remember { mutableStateOf(false) }
-    var mergeConflictPrompt by remember { mutableStateOf<String?>(null) }
-    var showHistoryDialog by remember { mutableStateOf(false) }
-    var historyItems by remember { mutableStateOf<List<HistoryBuildItem>>(emptyList()) }
-    var loadingHistory by remember { mutableStateOf(false) }
 
     // Confirmation dialog state (only shown if ZIP doesn't match any repo in your list)
     var pendingConfirmUri by remember { mutableStateOf<Uri?>(null) }
@@ -297,22 +283,6 @@ fun Zip2ApkScreen(
         if (pat.isNotBlank()) loadRepos()
     }
 
-    LaunchedEffect(selectedRepo, selectedBranch, branches, pat) {
-        if (pat.isNotBlank() && selectedRepo.isNotBlank() && selectedBranch.isNotBlank()) {
-            val gh = GitHubClient(pat)
-            val info = gh.getBranchCommitInfo(selectedRepo, selectedBranch)
-            latestCommit = info
-            newerBranchAlert = if (info != null && branches.size > 1) {
-                gh.findNewerBranchPush(selectedRepo, selectedBranch, info.timestampMs, branches)
-            } else {
-                null
-            }
-        } else {
-            latestCommit = null
-            newerBranchAlert = null
-        }
-    }
-
     // Handle shared/opened ZIP immediately (even while other repos are already building!)
     LaunchedEffect(incomingZipUri, repos, loadingMeta, pat) {
         if (incomingZipUri != null && pat.isNotBlank() && repos.isNotEmpty() && !loadingMeta) {
@@ -348,22 +318,6 @@ fun Zip2ApkScreen(
                             contentDescription = "Live Watch for Releases",
                             tint = if (isWatchingSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground
                         )
-                    }
-                    IconButton(
-                        onClick = {
-                            if (selectedRepo.isNotBlank()) {
-                                showHistoryDialog = true
-                                loadingHistory = true
-                                historyItems = emptyList()
-                                scope.launch {
-                                    historyItems = runCatching { GitHubClient(pat).listRecentBuilds(selectedRepo) }.getOrDefault(emptyList())
-                                    loadingHistory = false
-                                }
-                            }
-                        },
-                        enabled = pat.isNotBlank() && selectedRepo.isNotBlank()
-                    ) {
-                        Icon(Icons.Default.History, contentDescription = "Recent Builds / Rollback")
                     }
                     IconButton(
                         onClick = { showNewRepoDialog = true },
@@ -433,39 +387,6 @@ fun Zip2ApkScreen(
                 }
             )
 
-            if (latestCommit != null) {
-                Text(
-                    text = "Latest: \"${latestCommit!!.message}\" • ${formatTimeAgo(latestCommit!!.timestampMs)}",
-                    fontSize = 12.sp,
-                    color = Color(0xFF94A3B8),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            if (newerBranchAlert != null) {
-                val alert = newerBranchAlert!!
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            selectedBranch = alert.branch
-                            prefs.lastBranch = alert.branch
-                            newerBranchAlert = null
-                        },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF172554))
-                ) {
-                    Text(
-                        text = "New push on ${alert.branch} (${formatTimeAgo(alert.timestampMs)}) — Tap to switch",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                    )
-                }
-            }
-
             Spacer(modifier = Modifier.height(6.dp))
 
             Button(
@@ -492,53 +413,6 @@ fun Zip2ApkScreen(
                 Icon(Icons.Default.Download, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text("Fetch Latest APK", fontSize = 15.sp, fontWeight = FontWeight.Medium)
-            }
-
-            val defaultBranch = repos.firstOrNull { it.fullName == selectedRepo }?.defaultBranch?.ifBlank { "main" } ?: "main"
-            if (selectedRepo.isNotBlank() && selectedBranch.isNotBlank() && selectedBranch != defaultBranch) {
-                FilledTonalButton(
-                    onClick = {
-                        merging = true
-                        scope.launch {
-                            val res = runCatching {
-                                GitHubClient(pat).mergeBranchToDefault(
-                                    fullName = selectedRepo,
-                                    headBranch = selectedBranch,
-                                    baseBranch = defaultBranch,
-                                    deleteHeadAfterMerge = true
-                                )
-                            }.getOrElse { MergeResult("error", it.message ?: "Merge error") }
-                            merging = false
-                            when (res.status) {
-                                "merged", "already_up_to_date" -> {
-                                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                                    selectedBranch = defaultBranch
-                                    prefs.lastBranch = defaultBranch
-                                    loadRepos(forceSelectRepo = selectedRepo)
-                                }
-                                "conflict" -> {
-                                    mergeConflictPrompt = res.conflictPrompt
-                                }
-                                else -> {
-                                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
-                    },
-                    enabled = !merging && !loadingMeta,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Icon(Icons.Default.CallMerge, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (merging) "Merging..." else "Merge $selectedBranch → $defaultBranch",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
             }
 
             if (watchedRepo != null) {
@@ -575,65 +449,6 @@ fun Zip2ApkScreen(
                 BuildStatusCard(item = item, context = context)
             }
         }
-    }
-
-    if (showHistoryDialog) {
-        AlertDialog(
-            onDismissRequest = { showHistoryDialog = false },
-            title = { Text("Recent Builds (${selectedRepo.substringAfter('/')})") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (loadingHistory) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text("Loading recent APKs...", fontSize = 13.sp)
-                    } else if (historyItems.isEmpty()) {
-                        Text("No recent APK builds found.", fontSize = 13.sp)
-                    } else {
-                        historyItems.forEach { item ->
-                            Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        showHistoryDialog = false
-                                        BuildService.downloadHistory(context, selectedRepo, item)
-                                    },
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Text(item.title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                    Text(item.subtitle, fontSize = 11.sp, color = Color(0xFF94A3B8))
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showHistoryDialog = false }) { Text("Close") }
-            }
-        )
-    }
-
-    if (mergeConflictPrompt != null) {
-        val prompt = mergeConflictPrompt!!
-        AlertDialog(
-            onDismissRequest = { mergeConflictPrompt = null },
-            title = { Text("Merge Conflict") },
-            text = {
-                Text("GitHub couldn't auto-merge this branch because of conflicting edits. Copy this prompt and paste it into Antigravity to fix it automatically.")
-            },
-            confirmButton = {
-                Button(onClick = {
-                    copyToClipboard(context, prompt)
-                    mergeConflictPrompt = null
-                }) {
-                    Text("Copy Fix for AI")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { mergeConflictPrompt = null }) { Text("Cancel") }
-            }
-        )
     }
 
     if (showNewRepoDialog) {
@@ -841,22 +656,16 @@ private fun BuildStatusCard(item: RepoBuildItem, context: Context) {
                     val copyPayload = s.geminiPrompt ?: s.summary
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
                             onClick = { copyToClipboard(context, copyPayload) },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Copy for AI", fontSize = 13.sp)
-                        }
-                        OutlinedButton(
-                            onClick = { BuildService.retryBuild(context, item.repo, item.branch) },
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(Icons.Default.Replay, contentDescription = "Retry Build", modifier = Modifier.size(18.dp))
+                            Text("Copy for Gemini")
                         }
                         OutlinedButton(
                             onClick = { shareText(context, copyPayload) },
@@ -868,17 +677,6 @@ private fun BuildStatusCard(item: RepoBuildItem, context: Context) {
                 }
             }
         }
-    }
-}
-
-private fun formatTimeAgo(timestampMs: Long): String {
-    if (timestampMs <= 0L) return "just now"
-    val diffSec = ((System.currentTimeMillis() - timestampMs) / 1000L).coerceAtLeast(0L)
-    return when {
-        diffSec < 60L -> "just now"
-        diffSec < 3600L -> "${diffSec / 60L}m ago"
-        diffSec < 86400L -> "${diffSec / 3600L}h ago"
-        else -> "${diffSec / 86400L}d ago"
     }
 }
 
