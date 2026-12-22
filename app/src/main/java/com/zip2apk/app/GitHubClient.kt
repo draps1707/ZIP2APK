@@ -42,6 +42,28 @@ data class RemoteApkSource(
     val inProgressRunId: Long? = null
 )
 
+data class BranchCommitInfo(
+    val branch: String,
+    val sha: String,
+    val message: String,
+    val dateIso: String,
+    val timestampMs: Long
+)
+
+data class MergeResult(
+    val status: String, // "merged", "already_up_to_date", "conflict", "error"
+    val message: String,
+    val conflictPrompt: String? = null
+)
+
+data class HistoryBuildItem(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val releaseAssetUrl: String? = null,
+    val actionRunId: Long? = null
+)
+
 class BuildFailedException(
     val summary: String,
     val extractedLog: String,
@@ -825,6 +847,309 @@ jobs:
         apkFile
     }
 
+    private fun parseIsoToMillis(iso: String): Long {
+        if (iso.isBlank()) return 0L
+        return runCatching {
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+            fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
+            fmt.parse(iso)?.time ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    suspend fun getBranchCommitInfo(fullName: String, branch: String): BranchCommitInfo? = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, raw) = executeRaw(
+                requestBuilder("https://api.github.com/repos/$fullName/commits/$branch").build()
+            )
+            if (code !in 200..299) return@runCatching null
+            val obj = JSONObject(raw)
+            val sha = obj.getString("sha")
+            val commit = obj.getJSONObject("commit")
+            val msg = commit.optString("message", "").lineSequence().firstOrNull()?.trim().orEmpty()
+            val dateIso = commit.optJSONObject("committer")?.optString("date").orEmpty()
+                .ifBlank { commit.optJSONObject("author")?.optString("date").orEmpty() }
+            BranchCommitInfo(
+                branch = branch,
+                sha = sha,
+                message = msg.ifBlank { "Commit ${sha.take(7)}" },
+                dateIso = dateIso,
+                timestampMs = parseIsoToMillis(dateIso)
+            )
+        }.getOrNull()
+    }
+
+    suspend fun findNewerBranchPush(
+        fullName: String,
+        currentBranch: String,
+        currentTimestampMs: Long,
+        branches: List<String>
+    ): BranchCommitInfo? = withContext(Dispatchers.IO) {
+        val candidates = branches.filter { it != currentBranch }.take(6)
+        if (candidates.isEmpty()) return@withContext null
+        val cutoff24h = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        var freshest: BranchCommitInfo? = null
+        for (b in candidates) {
+            val info = getBranchCommitInfo(fullName, b) ?: continue
+            if (info.timestampMs > currentTimestampMs && info.timestampMs >= cutoff24h) {
+                if (freshest == null || info.timestampMs > freshest.timestampMs) {
+                    freshest = info
+                }
+            }
+        }
+        freshest
+    }
+
+    suspend fun mergeBranchToDefault(
+        fullName: String,
+        headBranch: String,
+        baseBranch: String,
+        deleteHeadAfterMerge: Boolean = true
+    ): MergeResult = withContext(Dispatchers.IO) {
+        val repoShort = fullName.substringAfter('/')
+        val payload = JSONObject()
+            .put("base", baseBranch)
+            .put("head", headBranch)
+            .put("commit_message", "Merge $headBranch into $baseBranch via Zip2Apk")
+            .toString()
+
+        val (code, body) = executeRaw(
+            requestBuilder("https://api.github.com/repos/$fullName/merges")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+        )
+
+        when (code) {
+            201 -> {
+                var deletedNote = ""
+                if (deleteHeadAfterMerge && headBranch != baseBranch) {
+                    val (delCode, _) = executeRaw(
+                        requestBuilder("https://api.github.com/repos/$fullName/git/refs/heads/$headBranch")
+                            .delete()
+                            .build()
+                    )
+                    if (delCode in 200..299) deletedNote = " & cleaned up $headBranch"
+                }
+                MergeResult("merged", "Merged $headBranch into $baseBranch$deletedNote.")
+            }
+            204 -> MergeResult("already_up_to_date", "$baseBranch already has all changes from $headBranch.")
+            409 -> MergeResult(
+                status = "conflict",
+                message = "Merge conflict between $headBranch and $baseBranch.",
+                conflictPrompt = "Resolve merge conflicts between branch `$headBranch` and `$baseBranch` in $repoShort, then commit and push cleanly."
+            )
+            else -> MergeResult("error", "Merge failed (HTTP $code): ${body.take(180)}")
+        }
+    }
+
+    suspend fun listRecentBuilds(fullName: String): List<HistoryBuildItem> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<HistoryBuildItem>()
+
+        // 1. Recent GitHub Releases with .apk assets
+        runCatching {
+            val (code, raw) = executeRaw(
+                requestBuilder("https://api.github.com/repos/$fullName/releases?per_page=8").build()
+            )
+            if (code in 200..299) {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val rel = arr.getJSONObject(i)
+                    if (rel.optBoolean("draft", false)) continue
+                    val relName = rel.optString("name").ifBlank { rel.optString("tag_name", "Release") }
+                    val pub = rel.optString("published_at", "").take(16).replace("T", " ")
+                    val assets = rel.optJSONArray("assets") ?: continue
+                    for (j in 0 until assets.length()) {
+                        val asset = assets.getJSONObject(j)
+                        val name = asset.optString("name")
+                        if (name.endsWith(".apk", ignoreCase = true)) {
+                            results.add(
+                                HistoryBuildItem(
+                                    id = "rel_${asset.getLong("id")}",
+                                    title = relName,
+                                    subtitle = "Release APK • $name • $pub",
+                                    releaseAssetUrl = asset.getString("url")
+                                )
+                            )
+                            break
+                        }
+                    }
+                    if (results.size >= 5) break
+                }
+            }
+        }
+
+        // 2. Supplement with recent successful Actions runs if < 5
+        if (results.size < 5) {
+            runCatching {
+                val (code, raw) = executeRaw(
+                    requestBuilder("https://api.github.com/repos/$fullName/actions/runs?status=success&per_page=8").build()
+                )
+                if (code in 200..299) {
+                    val runs = JSONObject(raw).optJSONArray("workflow_runs") ?: JSONArray()
+                    for (i in 0 until runs.length()) {
+                        val r = runs.getJSONObject(i)
+                        val id = r.getLong("id")
+                        val runNum = r.optInt("run_number", 0)
+                        val branch = r.optString("head_branch", "main")
+                        val created = r.optString("created_at", "").take(16).replace("T", " ")
+                        results.add(
+                            HistoryBuildItem(
+                                id = "run_$id",
+                                title = "Build #$runNum ($branch)",
+                                subtitle = "Actions Artifact • $created",
+                                actionRunId = id
+                            )
+                        )
+                        if (results.size >= 5) break
+                    }
+                }
+            }
+        }
+
+        results.take(5)
+    }
+
+    suspend fun downloadHistoryBuild(
+        fullName: String,
+        releaseAssetUrl: String?,
+        actionRunId: Long?,
+        cacheDir: File,
+        onProgress: (String) -> Unit
+    ): File = withContext(Dispatchers.IO) {
+        val safeRepoKey = fullName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val apkFile = File(cacheDir, "${safeRepoKey}_update.apk")
+        if (apkFile.exists()) apkFile.delete()
+
+        when {
+            !releaseAssetUrl.isNullOrBlank() -> {
+                onProgress("Downloading historical Release APK...")
+                val signedCdnUrl = resolveSignedDownloadUrl(releaseAssetUrl, acceptOctetStream = true)
+                downloadFileFast(signedCdnUrl, apkFile, cacheDir, safeRepoKey, onProgress)
+                if (!apkFile.exists() || apkFile.length() < 1024L) {
+                    throw IllegalStateException("Downloaded APK is empty.")
+                }
+                apkFile
+            }
+            actionRunId != null && actionRunId > 0L -> {
+                downloadArtifactFromRunId(fullName, actionRunId, cacheDir, onProgress)
+            }
+            else -> throw IllegalStateException("Invalid build selection.")
+        }
+    }
+
+    suspend fun triggerOrRepairAndBuild(
+        fullName: String,
+        branch: String,
+        cacheDir: File,
+        onProgress: (String) -> Unit
+    ): Pair<File, String> = withContext(Dispatchers.IO) {
+        onProgress("Starting GitHub Actions build on $branch...")
+
+        // 1. Try workflow_dispatch on existing workflow file
+        val dispatchStartMs = System.currentTimeMillis() - 5000L
+        var dispatched = false
+        val workflowCandidates = mutableListOf<String>()
+        runCatching {
+            val (wfCode, wfRaw) = executeRaw(
+                requestBuilder("https://api.github.com/repos/$fullName/actions/workflows").build()
+            )
+            if (wfCode in 200..299) {
+                val arr = JSONObject(wfRaw).optJSONArray("workflows") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val wf = arr.getJSONObject(i)
+                    val path = wf.optString("path", "")
+                    if (path.endsWith(".yml") || path.endsWith(".yaml")) {
+                        val fileName = path.substringAfterLast('/')
+                        if (!fileName.contains("keystore", ignoreCase = true)) {
+                            workflowCandidates.add(fileName)
+                        }
+                    }
+                }
+            }
+        }
+        if ("build.yml" !in workflowCandidates) workflowCandidates.add("build.yml")
+
+        val dispatchPayload = JSONObject().put("ref", branch).toString()
+        for (wfFile in workflowCandidates) {
+            val (dCode, _) = executeRaw(
+                requestBuilder("https://api.github.com/repos/$fullName/actions/workflows/$wfFile/dispatches")
+                    .post(dispatchPayload.toRequestBody(jsonMedia))
+                    .build()
+            )
+            if (dCode == 204 || dCode in 200..299) {
+                dispatched = true
+                break
+            }
+        }
+
+        if (dispatched) {
+            onProgress("Build triggered on $branch — waiting for runner...")
+            val headSha = getBranchCommitInfo(fullName, branch)?.sha.orEmpty()
+            val startWait = System.currentTimeMillis()
+            var foundRunId: Long? = null
+            while (System.currentTimeMillis() - startWait < 90_000L) {
+                delay(4000)
+                runCatching {
+                    val (code, raw) = executeRaw(
+                        requestBuilder("https://api.github.com/repos/$fullName/actions/runs?branch=$branch&per_page=5").build()
+                    )
+                    if (code in 200..299) {
+                        val runs = JSONObject(raw).optJSONArray("workflow_runs") ?: JSONArray()
+                        for (i in 0 until runs.length()) {
+                            val r = runs.getJSONObject(i)
+                            val createdMs = parseIsoToMillis(r.optString("created_at", ""))
+                            if (createdMs >= dispatchStartMs || (headSha.isNotBlank() && r.optString("head_sha") == headSha)) {
+                                foundRunId = r.getLong("id")
+                                break
+                            }
+                        }
+                    }
+                }
+                if (foundRunId != null) break
+            }
+            if (foundRunId != null) {
+                val apk = waitForRunIdAndDownloadApk(fullName, foundRunId!!, cacheDir, onProgress)
+                val marker = inspectLatestApkSource(fullName)?.marker ?: "run:$foundRunId"
+                return@withContext apk to marker
+            }
+        }
+
+        // 2. Auto-Repair Workflow: inject/update .github/workflows/build.yml on this branch so push triggers a build!
+        onProgress("Workflow missing/disabled on $branch — auto-repairing build.yml...")
+        val wfPath = ".github/workflows/build.yml"
+        var existingSha: String? = null
+        runCatching {
+            val (cCode, cRaw) = executeRaw(
+                requestBuilder("https://api.github.com/repos/$fullName/contents/$wfPath?ref=$branch").build()
+            )
+            if (cCode in 200..299) {
+                existingSha = JSONObject(cRaw).optString("sha", "").ifBlank { null }
+            }
+        }
+
+        val wfContent = generateDefaultBuildWorkflow(fullName.substringAfter('/'))
+            .replace("branches: [ main, master ]", "branches: [ main, master, \"**\" ]")
+        val contentB64 = Base64.encodeToString(wfContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val putObj = JSONObject()
+            .put("message", "Auto-repair build.yml for $branch via Zip2Apk")
+            .put("content", contentB64)
+            .put("branch", branch)
+        if (!existingSha.isNullOrBlank()) {
+            putObj.put("sha", existingSha)
+        }
+
+        val putResp = JSONObject(
+            executeJson(
+                requestBuilder("https://api.github.com/repos/$fullName/contents/$wfPath")
+                    .put(putObj.toString().toRequestBody(jsonMedia))
+                    .build()
+            )
+        )
+        val newCommitSha = putResp.getJSONObject("commit").getString("sha")
+        val apk = waitForBuildAndDownloadApk(fullName, branch, newCommitSha, cacheDir, onProgress)
+        val marker = inspectLatestApkSource(fullName)?.marker ?: "commit:$newCommitSha"
+        apk to marker
+    }
+
     suspend fun inspectLatestApkSource(fullName: String): RemoteApkSource? = withContext(Dispatchers.IO) {
         var inProgressRunId: Long? = null
         var inProgressLabel = "Active build"
@@ -936,9 +1261,88 @@ jobs:
 
     suspend fun fetchLatestApk(
         fullName: String,
+        branch: String,
         cacheDir: File,
         onProgress: (String) -> Unit
     ): Pair<File, String> = withContext(Dispatchers.IO) {
+        onProgress("Checking latest commit on $branch...")
+        val headCommit = if (branch.isNotBlank()) getBranchCommitInfo(fullName, branch) else null
+
+        // Strict Latest-Commit Check on the selected branch
+        if (headCommit != null) {
+            var matchingActiveRunId: Long? = null
+            var matchingSuccessRunId: Long? = null
+            runCatching {
+                val (code, raw) = executeRaw(
+                    requestBuilder("https://api.github.com/repos/$fullName/actions/runs?branch=$branch&per_page=8").build()
+                )
+                if (code in 200..299) {
+                    val runs = JSONObject(raw).optJSONArray("workflow_runs") ?: JSONArray()
+                    for (i in 0 until runs.length()) {
+                        val r = runs.getJSONObject(i)
+                        if (r.optString("head_sha") == headCommit.sha) {
+                            val status = r.optString("status")
+                            val conclusion = r.optString("conclusion")
+                            if (status == "in_progress" || status == "queued" || status == "waiting") {
+                                matchingActiveRunId = r.getLong("id")
+                                break
+                            }
+                            if (status == "completed" && conclusion == "success") {
+                                matchingSuccessRunId = r.getLong("id")
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (matchingActiveRunId != null) {
+                val downloaded = waitForRunIdAndDownloadApk(fullName, matchingActiveRunId!!, cacheDir, onProgress)
+                val finalMarker = inspectLatestApkSource(fullName)?.marker ?: "run:$matchingActiveRunId"
+                return@withContext downloaded to finalMarker
+            }
+
+            if (matchingSuccessRunId != null) {
+                val safeRepoKey = fullName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val apkFile = File(cacheDir, "${safeRepoKey}_update.apk")
+                if (apkFile.exists()) apkFile.delete()
+                val releaseAssetApiUrl = findMatchingReleaseApkAssetUrl(fullName, headCommit.sha)
+                if (releaseAssetApiUrl != null) {
+                    try {
+                        onProgress("Fetching Release APK (Fast CDN)...")
+                        val signedCdnUrl = resolveSignedDownloadUrl(releaseAssetApiUrl, acceptOctetStream = true)
+                        downloadFileFast(signedCdnUrl, apkFile, cacheDir, safeRepoKey, onProgress)
+                        if (apkFile.exists() && apkFile.length() > 1024L) {
+                            return@withContext apkFile to "commit:${headCommit.sha}"
+                        }
+                    } catch (_: Exception) {
+                        if (apkFile.exists()) apkFile.delete()
+                    }
+                }
+                val downloaded = downloadArtifactFromRunId(fullName, matchingSuccessRunId!!, cacheDir, onProgress)
+                return@withContext downloaded to "run:$matchingSuccessRunId"
+            }
+
+            // Latest commit on this branch has NO Actions run yet!
+            // Check if a direct Release APK was uploaded AFTER this commit; otherwise auto-trigger build!
+            val sourceCheck = inspectLatestApkSource(fullName)
+            val releaseTimeMs = if (sourceCheck?.releaseAssetUrl != null) parseIsoToMillis(sourceCheck.updatedAt) else 0L
+            if (sourceCheck?.releaseAssetUrl != null && releaseTimeMs >= headCommit.timestampMs && headCommit.timestampMs > 0L) {
+                val safeRepoKey = fullName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val apkFile = File(cacheDir, "${safeRepoKey}_update.apk")
+                if (apkFile.exists()) apkFile.delete()
+                onProgress("Fetching ${sourceCheck.label} (Fast CDN)...")
+                val signedCdnUrl = resolveSignedDownloadUrl(sourceCheck.releaseAssetUrl, acceptOctetStream = true)
+                downloadFileFast(signedCdnUrl, apkFile, cacheDir, safeRepoKey, onProgress)
+                if (apkFile.exists() && apkFile.length() > 1024L) {
+                    return@withContext apkFile to sourceCheck.marker
+                }
+            }
+
+            // Unbuilt commit detected -> auto-trigger workflow_dispatch (or auto-repair build.yml)!
+            return@withContext triggerOrRepairAndBuild(fullName, branch, cacheDir, onProgress)
+        }
+
         onProgress("Checking GitHub Releases & Actions...")
         val source = inspectLatestApkSource(fullName)
             ?: throw IllegalStateException("No Release APK or completed Actions build found in $fullName.")
